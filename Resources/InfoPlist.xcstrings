@@ -1,0 +1,64 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control scans your local network to find computers with Screen Sharing, Apple Remote Desktop and SSH, and connects to them."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control durchsucht dein lokales Netzwerk nach Computern mit Bildschirmfreigabe, Apple Remote Desktop und SSH und stellt eine Verbindung zu ihnen her."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control analiza tu red local para encontrar ordenadores con Compartir pantalla, Apple Remote Desktop y SSH, y se conecta a ellos."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control analiza tu red local para encontrar computadoras con Compartir pantalla, Apple Remote Desktop y SSH, y se conecta a ellas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control analyse votre réseau local pour trouver les ordinateurs avec le partage d’écran, Apple Remote Desktop et SSH, et s’y connecte."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control analizza la tua rete locale per trovare i computer con Condivisione schermo, Apple Remote Desktop e SSH, e si connette a essi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Controlはローカルネットワークをスキャンして、画面共有、Apple Remote Desktop、SSHが有効なコンピュータを見つけて接続します。"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Remote Control examina sua rede local para encontrar computadores com Compartilhamento de Tela, Apple Remote Desktop e SSH, e se conecta a eles."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remote Control 会扫描你的本地网络，查找启用了屏幕共享、Apple Remote Desktop 和 SSH 的电脑，并连接到它们。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}
