@@ -14,6 +14,9 @@ import zlib
 /// (RFB 3.8, VNC auth, Raw + Hextile + ZRLE + CopyRect).
 final class RFBClientTests: XCTestCase {
 
+    // MARK: - Fake server
+
+    /// A one-shot VNC server on a random loopback port that sends a scripted handshake and two updates.
     final class FakeServer {
         let listenFD: Int32
         let port: Int
@@ -29,14 +32,22 @@ final class RFBClientTests: XCTestCase {
             sa.sin_family = sa_family_t(AF_INET)
             sa.sin_addr.s_addr = inet_addr("127.0.0.1")
             sa.sin_port = 0
-            _ = withUnsafePointer(to: &sa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            // Port 0 lets the kernel pick a free port; getsockname reports which.
+            _ = withUnsafePointer(to: &sa) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
             Darwin.listen(lfd, 1)
             var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            _ = withUnsafeMutablePointer(to: &sa) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(lfd, $0, &len) } }
+            _ = withUnsafeMutablePointer(to: &sa) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(lfd, $0, &len) }
+            }
             listenFD = lfd
             port = Int(UInt16(bigEndian: sa.sin_port))
         }
 
+        /// Reads exactly `n` bytes, or fewer if the client closes the connection.
         func readN(_ fd: Int32, _ n: Int) -> [UInt8] {
             var buf = [UInt8](repeating: 0, count: n)
             var got = 0
@@ -49,9 +60,12 @@ final class RFBClientTests: XCTestCase {
         }
         func send(_ fd: Int32, _ b: [UInt8]) { _ = b.withUnsafeBytes { write(fd, $0.baseAddress!, b.count) } }
 
+        /// A 32-bit little-endian pixel (BGRX), matching the pixel format the client asks for.
         static func px(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> [UInt8] { [b, g, r, 0] }
+        /// A 3-byte ZRLE "CPIXEL": the padding byte is dropped when depth is 24 or less.
         static func cpx(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> [UInt8] { [b, g, r] }
 
+        /// Compresses with a sync flush, keeping `stream` open: ZRLE uses one zlib stream for the whole connection.
         func deflateSync(_ input: [UInt8], stream: inout z_stream) -> [UInt8] {
             var input = input
             var out = [UInt8](repeating: 0, count: input.count + 1024)
@@ -66,11 +80,13 @@ final class RFBClientTests: XCTestCase {
             return Array(out[0..<produced])
         }
 
+        /// Serves one client: version, VNC auth, ServerInit, then two framebuffer updates.
         func run(password: String) {
             let fd = accept(listenFD, nil, nil)
             defer { close(fd); close(listenFD) }
             send(fd, Array("RFB 003.008\n".utf8))
             _ = readN(fd, 12)
+            // Offer one security type: 2 (VNC authentication).
             send(fd, [1, 2])
             guard readN(fd, 1) == [2] else { error = "client did not pick VNC auth"; return }
             let challenge = (0..<16).map { _ in UInt8.random(in: 0...255) }
@@ -82,12 +98,13 @@ final class RFBClientTests: XCTestCase {
             _ = readN(fd, 1) // ClientInit
             var si: [UInt8] = []
             si.appendU16(100); si.appendU16(80)
+            // Pixel format: 32 bpp, depth 24, little-endian, true colour, RGB max 255, shifts 16/8/0.
             si += [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]
             si.appendU32(4); si += Array("Fake".utf8)
             send(fd, si)
             _ = readN(fd, 20)                 // SetPixelFormat
             let encHdr = readN(fd, 4)         // SetEncodings header
-            _ = readN(fd, Int(encHdr[2]) << 8 | Int(encHdr[3]) * 4)
+            _ = readN(fd, (Int(encHdr[2]) << 8 | Int(encHdr[3])) * 4)
             _ = readN(fd, 10)                 // FramebufferUpdateRequest
 
             var msg: [UInt8] = [0, 0]
@@ -97,11 +114,14 @@ final class RFBClientTests: XCTestCase {
             for _ in 0..<4 { msg += Self.px(0, 0, 255) }
             // 2) Hextile 16x16 at (10,10): bg red, one fg white subrect at (2,3) size 4x5
             msg.appendU16(10); msg.appendU16(10); msg.appendU16(16); msg.appendU16(16); msg.appendU32(5)
+            // Subencoding flags: BackgroundSpecified | ForegroundSpecified | AnySubrects.
             msg += [2 | 4 | 8]
             msg += Self.px(255, 0, 0)
             msg += Self.px(255, 255, 255)
+            // One subrect: position as x<<4|y, size as (w-1)<<4|(h-1).
             msg += [1, (2 << 4) | 3, (3 << 4) | 4]
             // 3) ZRLE 64x64 at (30,10): one tile, packed palette (2 colours) top half green, bottom half yellow
+            // Subencoding 2 = 2-colour packed palette, 1 bit per pixel, 8 bytes per 64-pixel row.
             var tile: [UInt8] = [2]
             tile += Self.cpx(0, 255, 0) + Self.cpx(255, 255, 0)
             for row in 0..<64 { tile += [UInt8](repeating: row < 32 ? 0x00 : 0xFF, count: 8) }
@@ -130,12 +150,16 @@ final class RFBClientTests: XCTestCase {
         }
     }
 
+    // MARK: - Tests
+
+    /// RGB of one pixel in a frame from the client.
     static func pixel(_ img: CGImage, _ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8) {
         let data = img.dataProvider!.data! as Data
         let o = y * img.bytesPerRow + x * 4
         return (data[o + 2], data[o + 1], data[o])  // BGRX → RGB
     }
 
+    /// Connects, authenticates and decodes every supported encoding into the right pixels.
     func testFakeServerEndToEnd() throws {
         let server = FakeServer()
         let t = Thread { server.run(password: "pa55") }
@@ -178,6 +202,7 @@ final class RFBClientTests: XCTestCase {
         XCTAssertTrue(Self.pixel(frames[1], 3, 43) == (255, 0, 255), "zrle second update (persistent stream)")
     }
 
+    /// A rejected password surfaces as `authenticationFailed` with the server's reason string.
     func testWrongPasswordReportsAuthFailure() {
         let server = FakeServer()
         let t = Thread { server.run(password: "right") }
@@ -209,7 +234,9 @@ final class RFBClientTests: XCTestCase {
         conn.onEvent = { e in
             if case .closed(let err) = e {
                 print("LIVE RESULT:", String(describing: err), err?.localizedDescription ?? "")
-                if case .authenticationFailed? = err as? RFBError {} else { XCTFail("expected auth failure, got \(String(describing: err))") }
+                if case .authenticationFailed? = err as? RFBError {} else {
+                    XCTFail("expected auth failure, got \(String(describing: err))")
+                }
                 done.fulfill()
             }
         }
