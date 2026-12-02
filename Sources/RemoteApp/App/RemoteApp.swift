@@ -8,12 +8,15 @@
 import SwiftUI
 import AppKit
 
+/// Identifies a Screen Sharing window: which machine, and whether to start in observe (view-only) mode.
 struct ScreenRequest: Codable, Hashable {
     var machineID: UUID
     var observe: Bool
 }
 
+/// Identifies a Batch window: the target machines and what to run on them.
 struct BatchRequest: Codable, Hashable {
+    /// A shell command typed by the user, a power action (by `PowerAction` raw value), or curtain on/off.
     enum Mode: Codable, Hashable {
         case command
         case power(String)
@@ -23,6 +26,8 @@ struct BatchRequest: Codable, Hashable {
     var mode: Mode
 }
 
+/// Process entry point. Kept separate from the SwiftUI `App` so the askpass helper path can exit
+/// before any UI is created.
 @main
 enum Entry {
     static func main() {
@@ -32,6 +37,7 @@ enum Entry {
     }
 }
 
+/// Handles launch-time setup: activation, `--light`/`--dark` overrides, demo window sizing and update checks.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -47,9 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         NSApp.activate()
-        // Looks for a newer release on GitHub shortly after launch, then daily. Demo mode stays offline.
+        // Look for a newer release on GitHub shortly after launch, then daily. Demo mode stays offline.
         if !DemoData.isEnabled { Updater.shared.start() }
     }
+
+    /// Keep running with no windows open, as Mac apps usually do.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
@@ -61,6 +69,7 @@ final class AppUI {
     var showSettings = false
 }
 
+/// The SwiftUI app: the main window plus one window group per tool (screen, multiview, terminal, batch, files).
 struct RemoteDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @State private var store = MachineStore.shared
@@ -116,10 +125,10 @@ struct RemoteDesktopApp: App {
                 .environment(store).environment(settings)
         }
         .defaultSize(width: 1100, height: 680)
-
     }
 }
 
+/// Menu bar commands: Settings, Check for Updates, Scan Network and Refresh Status.
 struct AppCommands: Commands {
     var store: MachineStore
     var settings: AppSettings

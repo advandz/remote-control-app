@@ -21,7 +21,9 @@ enum UpdateSigning {
     }
 
     /// True when `signature` (base64 text) is a valid signature of this file and version.
-    nonisolated static func verify(file: URL, version: String, signature: String, publicKey: String = UpdateSigning.publicKey) -> Bool {
+    nonisolated static func verify(
+        file: URL, version: String, signature: String, publicKey: String = UpdateSigning.publicKey
+    ) -> Bool {
         guard let keyData = Data(base64Encoded: publicKey),
               let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
               let sig = Data(base64Encoded: signature.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -29,6 +31,7 @@ enum UpdateSigning {
         else { return false }
         defer { try? handle.close() }
         var hasher = SHA256()
+        // Hash in 1 MB chunks so a large disk image isn't loaded into memory at once.
         while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
         let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         return key.isValidSignature(sig, for: message(version: version, sha256: hash))

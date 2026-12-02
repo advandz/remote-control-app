@@ -8,9 +8,11 @@
 import Foundation
 import Network
 
-/// Browses Bonjour for screen sharing / SSH services and resolves them to IPv4 addresses.
+/// Browses Bonjour for remote-access services (screen sharing, SSH, file sharing, RDP) and resolves
+/// each one to an IPv4 address, so machines that advertise themselves are found even outside the scanned ranges.
 @MainActor
 final class BonjourBrowser {
+    /// A resolved service instance.
     struct Found {
         var name: String
         var address: String
@@ -18,6 +20,7 @@ final class BonjourBrowser {
         var services: ServiceSet
     }
 
+    /// Bonjour service types to browse, and the service each one implies.
     static let types: [(String, ServiceSet)] = [
         ("_rfb._tcp", .vnc),
         ("_ssh._tcp", .ssh),
@@ -29,12 +32,15 @@ final class BonjourBrowser {
 
     private var browsers: [NWBrowser] = []
     private var resolving: [NWConnection] = []
+    /// "name|type" keys already resolved, so repeated browse updates don't reconnect.
     private var resolved = Set<String>()
+    /// Addresses found so far; the scanner keeps these online even if no port probe answered.
     private(set) var foundAddresses: [String] = []
     private let onFound: (Found) -> Void
 
     init(onFound: @escaping (Found) -> Void) { self.onFound = onFound }
 
+    /// Starts one browser per service type on the main queue.
     func start() {
         for (type, service) in Self.types {
             let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: .tcp)
@@ -48,6 +54,7 @@ final class BonjourBrowser {
         }
     }
 
+    /// Cancels all browsers and in-flight resolutions.
     func stop() {
         browsers.forEach { $0.cancel() }
         browsers.removeAll()
@@ -55,12 +62,15 @@ final class BonjourBrowser {
         resolving.removeAll()
     }
 
+    /// Resolves a service endpoint to an address. Network.framework has no plain "resolve" call, so this
+    /// opens a TCP connection and reads the remote address from the connected path.
     private func resolve(_ endpoint: NWEndpoint, service: ServiceSet) {
         guard case let .service(name, type, _, _) = endpoint else { return }
         let key = "\(name)|\(type)"
         guard !resolved.contains(key) else { return }
         resolved.insert(key)
 
+        // Force IPv4: the rest of the app (scanning, ARP, Wake-on-LAN) works with IPv4 addresses.
         let params = NWParameters.tcp
         if let ip = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options { ip.version = .v4 }
         let conn = NWConnection(to: endpoint, using: params)
@@ -71,6 +81,7 @@ final class BonjourBrowser {
             case .ready:
                 if case let .hostPort(host, port)? = conn.currentPath?.remoteEndpoint {
                     var address = "\(host)"
+                    // Drop any "%en0" interface scope suffix.
                     if let pct = address.firstIndex(of: "%") { address = String(address[..<pct]) }
                     if NetworkInterfaceInfo.parseIP(address) != nil {
                         let found = Found(name: name, address: address, port: Int(port.rawValue), services: service)
@@ -87,6 +98,7 @@ final class BonjourBrowser {
             }
         }
         conn.start(queue: .main)
+        // Give up on services that never become reachable.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak conn] in conn?.cancel() }
     }
 }

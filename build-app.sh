@@ -49,6 +49,7 @@ for dir in "$APP"/Contents/Resources/*.lproj; do
   /usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations: string $(basename "$dir" .lproj)" "$APP/Contents/Info.plist"
 done
 # Not sandboxed: the app runs /usr/bin/ssh and sftp, reads ~/.ssh and sends broadcast UDP (Wake-on-LAN).
+# SIGN_IDENTITY picks a Developer ID; the default "-" signs ad hoc. Hardened runtime either way.
 codesign --force --sign "${SIGN_IDENTITY:--}" --options runtime "$APP"
 echo "Built $APP ($(lipo -archs "$APP/Contents/MacOS/RemoteControl"))"
 # Disk image for a GitHub release: the app plus a shortcut to /Applications to drag it onto.

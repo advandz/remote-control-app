@@ -30,6 +30,8 @@ enum CurtainService {
     echo "Curtain enabled"
     """#
 
+    // Linux / X11: re-enable the input devices saved in the flag file and remove it, which stops the
+    // DPMS loop; wait for the loop's last pass before turning the monitor back on.
     static let linuxOff = #"""
     export DISPLAY="${DISPLAY:-:0}"
     if [ -z "$XAUTHORITY" ]; then
@@ -53,6 +55,7 @@ enum CurtainService {
         return "schtasks /Create /F /TN RemoteCurtain /SC ONCE /ST 00:00 /IT /TR \"powershell -WindowStyle Hidden -NoProfile -Command \\\"\(ps)\\\"\" >NUL && schtasks /Run /TN RemoteCurtain && schtasks /Delete /F /TN RemoteCurtain >NUL"
     }
 
+    /// Turns curtain mode on or off over SSH. Returns exit code 2 with the reason for unsupported systems.
     @MainActor
     static func set(_ on: Bool, machine: Machine) async -> ProcessResult {
         switch machine.os {

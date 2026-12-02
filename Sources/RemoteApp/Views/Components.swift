@@ -7,6 +7,7 @@
 
 import SwiftUI
 
+/// A small green/grey dot showing whether a machine is reachable.
 struct StatusDot: View {
     var online: Bool
     var body: some View {
@@ -18,6 +19,7 @@ struct StatusDot: View {
     }
 }
 
+/// Capsule badges for the remote services (ARD, VNC, SSH, RDP) a machine offers.
 struct ServiceBadges: View {
     var services: ServiceSet
     var compact = false
@@ -27,11 +29,14 @@ struct ServiceBadges: View {
                 Label(label, systemImage: symbol)
                     .labelStyle(.titleOnly)
                     .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold, design: .rounded))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
                     .glassEffect(.regular.tint(tint(label).opacity(0.35)), in: .capsule)
             }
         }
     }
+
+    /// Badge colour for a service label, so each protocol is recognisable at a glance.
     func tint(_ l: String) -> Color {
         switch l {
         case "ARD": return .purple
@@ -43,6 +48,7 @@ struct ServiceBadges: View {
     }
 }
 
+/// The SF Symbol for a machine's operating system, tinted per OS.
 struct OSIcon: View {
     var os: RemoteOS
     var size: CGFloat = 14
@@ -80,6 +86,7 @@ struct GlassStatusPill: View {
     }
 }
 
+/// A short message shown briefly at the top of the main window.
 struct Toast: Identifiable, Equatable {
     let id = UUID()
     var text: String
@@ -87,22 +94,26 @@ struct Toast: Identifiable, Equatable {
     var isError = false
 }
 
+/// App-wide queue of one toast at a time; any view can post a message through `shared`.
 @MainActor
 @Observable
 final class ToastCenter {
     static let shared = ToastCenter()
     var current: Toast?
 
+    /// Shows `text` for a few seconds. Errors get a warning symbol and red tint.
     func show(_ text: String, symbol: String = "checkmark.circle", error: Bool = false) {
         let t = Toast(text: text, symbol: error ? "exclamationmark.triangle" : symbol, isError: error)
         current = t
         Task {
             try? await Task.sleep(for: .seconds(3.5))
+            // Only clear our own toast; a newer one may have replaced it meanwhile.
             if current?.id == t.id { current = nil }
         }
     }
 }
 
+/// Renders the current toast from `ToastCenter`; place it in an overlay at the top of a window.
 struct ToastOverlay: View {
     var center = ToastCenter.shared
     var body: some View {
@@ -118,6 +129,7 @@ struct ToastOverlay: View {
 }
 
 extension Machine {
+    /// Short relative time ("5 min. ago") for when a machine was last seen, or a dash if never.
     static func lastSeenText(_ d: Date?) -> String {
         guard let d else { return "—" }
         let f = RelativeDateTimeFormatter()

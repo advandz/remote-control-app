@@ -8,6 +8,7 @@
 import Foundation
 import Darwin
 
+/// Errors raised by `BlockingSocket`, with user-facing descriptions.
 enum SocketError: LocalizedError {
     case resolve(String)
     case connect(String)
@@ -26,17 +27,22 @@ enum SocketError: LocalizedError {
     }
 }
 
-/// A simple blocking TCP socket with a small read buffer. Reads happen on the
-/// connection's own thread; writes are serialized with a lock.
+/// A simple blocking TCP socket with a 256 KiB read buffer. Reads happen on the
+/// connection's own thread; writes are serialized with a lock so input events
+/// from the main thread can be sent while the reader is blocked.
 final class BlockingSocket {
     private var fd: Int32 = -1
     private let writeLock = NSLock()
+    /// Unread data lives in `buffer[bufStart..<bufEnd]`.
     private var buffer = [UInt8](repeating: 0, count: 256 * 1024)
     private var bufStart = 0
     private var bufEnd = 0
 
     deinit { close() }
 
+    // MARK: - Connection
+
+    /// Resolves `host` and tries each address in turn until one connects within `timeout`.
     func connect(host: String, port: Int, timeout: TimeInterval) throws {
         var hints = addrinfo(ai_flags: AI_ADDRCONFIG, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM,
                              ai_protocol: IPPROTO_TCP, ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
@@ -51,9 +57,13 @@ final class BlockingSocket {
         while let a = ai {
             let s = socket(a.pointee.ai_family, a.pointee.ai_socktype, a.pointee.ai_protocol)
             if s >= 0 {
+                // NOSIGPIPE: a write to a dropped peer returns EPIPE instead of killing the app.
+                // NODELAY: input events are tiny and latency-sensitive, so don't let Nagle batch them.
                 var on: Int32 = 1
                 setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
                 setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, socklen_t(MemoryLayout<Int32>.size))
+                // Connect in non-blocking mode so we can enforce our own timeout with poll(),
+                // then switch back to blocking for normal I/O.
                 let flags = fcntl(s, F_GETFL)
                 _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
                 let r = Darwin.connect(s, a.pointee.ai_addr, a.pointee.ai_addrlen)
@@ -61,6 +71,7 @@ final class BlockingSocket {
                 if !ok && errno == EINPROGRESS {
                     var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
                     if poll(&pfd, 1, Int32(timeout * 1000)) > 0 {
+                        // Writable doesn't mean connected; SO_ERROR holds the real outcome.
                         var err: Int32 = 0
                         var len = socklen_t(MemoryLayout<Int32>.size)
                         getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len)
@@ -84,6 +95,7 @@ final class BlockingSocket {
         throw SocketError.connect(lastError)
     }
 
+    /// Closes the socket. `shutdown` first so a read blocked on another thread returns immediately.
     func close() {
         if fd >= 0 {
             shutdown(fd, SHUT_RDWR)
@@ -92,10 +104,13 @@ final class BlockingSocket {
         }
     }
 
+    // MARK: - Reading
+
+    /// Reads whatever the kernel has (at least one byte) into the free tail of the buffer.
     private func fill() throws {
         if bufStart == bufEnd { bufStart = 0; bufEnd = 0 }
         if bufEnd == buffer.count {
-            // compact
+            // No room at the end: move the unread bytes to the front.
             let n = bufEnd - bufStart
             buffer.withUnsafeMutableBufferPointer { p in
                 _ = memmove(p.baseAddress!, p.baseAddress! + bufStart, n)
@@ -114,6 +129,7 @@ final class BlockingSocket {
         bufEnd += n
     }
 
+    /// Reads exactly `count` bytes, blocking until they arrive.
     func readBytes(_ count: Int) throws -> [UInt8] {
         var out = [UInt8]()
         out.reserveCapacity(count)
@@ -135,7 +151,10 @@ final class BlockingSocket {
         }
     }
 
+    /// Discards `count` bytes.
     func skip(_ count: Int) throws { try readInto(count: count) { _ in } }
+
+    // RFB integers are big-endian ("network order") unless noted.
 
     func u8() throws -> UInt8 {
         if bufStart == bufEnd { try fill() }
@@ -147,8 +166,10 @@ final class BlockingSocket {
         let b = try readBytes(4)
         return UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3])
     }
-    /// Little-endian 32-bit read without allocation (used for pixels).
+    /// Little-endian 32-bit read without allocation (used for pixels, since we ask
+    /// the server for little-endian pixel data).
     @inline(__always) func u32le() throws -> UInt32 {
+        // Fast path when all four bytes are already buffered.
         if bufEnd - bufStart >= 4 {
             let v = UInt32(buffer[bufStart]) | UInt32(buffer[bufStart + 1]) << 8
                 | UInt32(buffer[bufStart + 2]) << 16 | UInt32(buffer[bufStart + 3]) << 24
@@ -160,6 +181,9 @@ final class BlockingSocket {
     }
     func s32() throws -> Int32 { Int32(bitPattern: try u32()) }
 
+    // MARK: - Writing
+
+    /// Writes all of `bytes`, retrying partial writes. Safe to call from any thread.
     func write(_ bytes: [UInt8]) throws {
         writeLock.lock(); defer { writeLock.unlock() }
         guard fd >= 0 else { throw SocketError.closed }
@@ -177,6 +201,7 @@ final class BlockingSocket {
     }
 }
 
+/// Big-endian helpers for building RFB messages.
 extension Array where Element == UInt8 {
     mutating func appendU16(_ v: UInt16) { append(UInt8(v >> 8)); append(UInt8(v & 0xff)) }
     mutating func appendU32(_ v: UInt32) {

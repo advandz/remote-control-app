@@ -9,7 +9,9 @@ import XCTest
 import CryptoKit
 @testable import RemoteApp
 
+/// Checks the updater's security gates: signature verification, version parsing and trusted download hosts.
 final class UpdaterTests: XCTestCase {
+    /// Hex SHA-256 of a file, as `UpdateSigning.message` expects.
     private func hash(_ url: URL) -> String {
         SHA256.hash(data: (try? Data(contentsOf: url)) ?? Data()).map { String(format: "%02x", $0) }.joined()
     }
@@ -29,7 +31,7 @@ final class UpdaterTests: XCTestCase {
         XCTAssertFalse(UpdateSigning.verify(file: file, version: "1.2.0", signature: sig, publicKey: other))
         XCTAssertFalse(UpdateSigning.verify(file: file, version: "1.2.0", signature: "", publicKey: pub))
         XCTAssertFalse(UpdateSigning.verify(file: file, version: "1.2.0", signature: "not base64!!", publicKey: pub))
-        // A signature made with the app's real key can't be forged here, so the built-in key rejects ours.
+        // The test key isn't the app's real key, so the built-in public key must reject this signature.
         XCTAssertFalse(UpdateSigning.verify(file: file, version: "1.2.0", signature: sig))
         try Data("tampered disk image".utf8).write(to: file)
         XCTAssertFalse(UpdateSigning.verify(file: file, version: "1.2.0", signature: sig, publicKey: pub))
@@ -50,10 +52,12 @@ final class UpdaterTests: XCTestCase {
     }
 
     func testOnlyGitHubDownloadsAreTrusted() {
-        XCTAssertTrue(Updater.isTrusted(URL(string: "https://github.com/advandz/remote-control-app/releases/download/v1.1/x.dmg")!))
+        let releaseURL = URL(string: "https://github.com/advandz/remote-control-app/releases/download/v1.1/x.dmg")!
+        XCTAssertTrue(Updater.isTrusted(releaseURL))
         XCTAssertTrue(Updater.isTrusted(URL(string: "https://objects.githubusercontent.com/x.dmg")!))
         XCTAssertFalse(Updater.isTrusted(URL(string: "http://github.com/x.dmg")!))
         XCTAssertFalse(Updater.isTrusted(URL(string: "https://github.com.evil.example/x.dmg")!))
+        // Plain HTTP to localhost is allowed only when testing with a feed override.
         XCTAssertFalse(Updater.isTrusted(URL(string: "http://localhost:8000/x.dmg")!))
         XCTAssertTrue(Updater.isTrusted(URL(string: "http://localhost:8000/x.dmg")!, testing: true))
     }

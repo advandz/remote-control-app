@@ -8,6 +8,7 @@
 import Foundation
 import Observation
 
+/// The list of known machines (saved and discovered), persisted as JSON in Application Support.
 @MainActor
 @Observable
 final class MachineStore {
@@ -16,6 +17,7 @@ final class MachineStore {
     var machines: [Machine] = []
     var scanner = NetworkScanner()
 
+    /// `~/Library/Application Support/Remote Control/machines.json`, created on first use.
     private let fileURL: URL = {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = support.appendingPathComponent("Remote Control", isDirectory: true)
@@ -32,13 +34,17 @@ final class MachineStore {
 
     init() { load() }
 
+    // MARK: - Lookup
+
     func machine(_ id: UUID) -> Machine? { machines.first { $0.id == id } }
     func machines(_ ids: [UUID]) -> [Machine] { ids.compactMap(machine) }
 
+    /// Distinct non-empty group names, sorted.
     var groups: [String] {
         Array(Set(machines.compactMap { $0.group }.filter { !$0.isEmpty })).sorted()
     }
 
+    /// Machines matching a sidebar filter and a search string (name, address, hostname or MAC).
     func filtered(_ item: SidebarItem?, search: String) -> [Machine] {
         var list: [Machine]
         switch item ?? .all {
@@ -59,8 +65,15 @@ final class MachineStore {
         return list
     }
 
+    // MARK: - Editing
+
+    /// Replaces the machine with the same ID, or appends it if it's new.
     func update(_ machine: Machine) {
-        if let i = machines.firstIndex(where: { $0.id == machine.id }) { machines[i] = machine } else { machines.append(machine) }
+        if let i = machines.firstIndex(where: { $0.id == machine.id }) {
+            machines[i] = machine
+        } else {
+            machines.append(machine)
+        }
         save()
     }
 
@@ -71,6 +84,7 @@ final class MachineStore {
         save()
     }
 
+    /// Removes machines along with their stored passwords.
     func remove(_ ids: Set<UUID>) {
         for id in ids {
             KeychainService.delete(kind: .screenSharing, account: id.uuidString)
@@ -90,7 +104,10 @@ final class MachineStore {
         save()
     }
 
-    /// Merges a scan result into the list (matching by MAC, then address).
+    // MARK: - Scanning
+
+    /// Merges a scan result into the list, matching by MAC first (DHCP addresses change), then by address.
+    /// Fields the scan didn't find are left as they were.
     func merge(_ host: DiscoveredHost) {
         let idx = machines.firstIndex { m in
             if let mac = host.macAddress, let mm = m.macAddress, mac == mm { return true }
@@ -104,6 +121,7 @@ final class MachineStore {
         if !host.services.isEmpty { m.services = host.services }
         if let b = host.sshBanner { m.sshBanner = b }
         if let r = host.rfbVersion { m.rfbVersion = r }
+        // Don't override an OS the user set on a saved machine.
         if host.os != .unknown && (m.os == .unknown || !m.isSaved) { m.os = host.os }
         if let d = host.osDetail { m.osDetail = d }
         if let p = host.vncPort { m.vncPort = p }
@@ -112,10 +130,12 @@ final class MachineStore {
         if let idx { machines[idx] = m } else { machines.append(m) }
     }
 
+    /// Marks every machine whose address wasn't seen in the last scan as offline.
     func markOffline(except seen: Set<String>) {
         for i in machines.indices where !seen.contains(machines[i].address) { machines[i].isOnline = false }
     }
 
+    /// Fills in a MAC address learned from the ARP table, without overwriting a known one.
     func setMAC(address: String, mac: String) {
         for i in machines.indices where machines[i].address == address && machines[i].macAddress == nil {
             machines[i].macAddress = mac
@@ -127,10 +147,12 @@ final class MachineStore {
         scanner.start(settings: settings, store: self)
     }
 
-    /// Quick reachability check of known machines.
+    /// Quick reachability check of known machines: online if any of SSH, VNC, ARD (3283) or SMB (445) answers.
     func refreshStatus() async {
         if DemoData.isEnabled { return }
-        let targets = machines.map { ($0.id, $0.address, $0.canSSH ? $0.sshPort : 22, $0.canScreenShare ? $0.vncPort : 5900) }
+        let targets = machines.map {
+            ($0.id, $0.address, $0.canSSH ? $0.sshPort : 22, $0.canScreenShare ? $0.vncPort : 5900)
+        }
         await withTaskGroup(of: (UUID, Bool).self) { group in
             for (id, address, sshPort, vncPort) in targets {
                 group.addTask {
@@ -147,6 +169,8 @@ final class MachineStore {
         }
         save()
     }
+
+    // MARK: - Persistence
 
     func load() {
         if DemoData.isEnabled { machines = DemoData.machines; return }

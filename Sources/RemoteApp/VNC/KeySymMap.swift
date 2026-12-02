@@ -9,6 +9,7 @@ import AppKit
 
 /// Maps macOS key events to X11 keysyms as used by RFB KeyEvent messages.
 enum KeySymMap {
+    /// Virtual key codes for keys that don't produce a usable character, mapped to their keysyms.
     static let special: [UInt16: UInt32] = [
         36: 0xff0d,   // Return
         76: 0xff8d,   // Keypad Enter
@@ -25,19 +26,20 @@ enum KeySymMap {
         122: 0xffbe, 120: 0xffbf, 99: 0xffc0, 118: 0xffc1, 96: 0xffc2, 97: 0xffc3,
         98: 0xffc4, 100: 0xffc5, 101: 0xffc6, 109: 0xffc7, 103: 0xffc8, 111: 0xffc9, // F1–F12
         105: 0xffca, 107: 0xffcb, 113: 0xffcc, 106: 0xffcd, 64: 0xffce, 79: 0xffcf, 80: 0xffd0, // F13–F19
-        // Keypad
+        // Keypad 0–9, then . * + / - = and Clear (sent as Num_Lock)
         82: 0xffb0, 83: 0xffb1, 84: 0xffb2, 85: 0xffb3, 86: 0xffb4, 87: 0xffb5,
         88: 0xffb6, 89: 0xffb7, 91: 0xffb8, 92: 0xffb9,
         65: 0xffae, 67: 0xffaa, 69: 0xffab, 75: 0xffaf, 78: 0xffad, 81: 0xffbd, 71: 0xff7f
     ]
 
     /// Modifier key codes → (keysym, flag) pairs.
+    /// With `commandAsControl`, Command is sent as Control (useful for Windows/Linux hosts).
     static func modifier(keyCode: UInt16, commandAsControl: Bool) -> (UInt32, NSEvent.ModifierFlags)? {
         switch keyCode {
-        case 56: return (0xffe1, .shift)
-        case 60: return (0xffe2, .shift)
-        case 59: return (0xffe3, .control)
-        case 62: return (0xffe4, .control)
+        case 56: return (0xffe1, .shift)    // Shift_L
+        case 60: return (0xffe2, .shift)    // Shift_R
+        case 59: return (0xffe3, .control)  // Control_L
+        case 62: return (0xffe4, .control)  // Control_R
         case 58: return (0xffe9, .option)   // Alt_L
         case 61: return (0xffea, .option)   // Alt_R
         case 55: return (commandAsControl ? 0xffe3 : 0xffeb, .command)  // Super_L
@@ -47,12 +49,15 @@ enum KeySymMap {
         }
     }
 
+    /// Keysym for a key event: special keys by key code, everything else by its unmodified character.
     static func keysym(for event: NSEvent) -> UInt32? {
         if let s = special[event.keyCode] { return s }
         guard let chars = event.charactersIgnoringModifiers, let scalar = chars.unicodeScalars.first else { return nil }
         return keysym(for: scalar)
     }
 
+    /// Keysym for a character. Control characters map to their function keysyms,
+    /// Latin-1 maps directly, and anything else uses the X11 Unicode range (0x01000000 + code point).
     static func keysym(for scalar: Unicode.Scalar) -> UInt32 {
         let v = scalar.value
         switch v {

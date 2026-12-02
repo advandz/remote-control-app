@@ -10,6 +10,9 @@ import Network
 import Darwin
 import Observation
 
+// MARK: - Discovery types
+
+/// What a scan learned about one address. Merged into `MachineStore` as a `Machine`.
 struct DiscoveredHost {
     var address: String
     var hostname: String?
@@ -23,6 +26,7 @@ struct DiscoveredHost {
     var osDetail: String?
 }
 
+/// An active IPv4 interface on this Mac. Addresses are `UInt32` in host byte order so subnet maths is simple.
 struct NetworkInterfaceInfo: Hashable {
     var name: String
     var address: UInt32   // host byte order
@@ -30,15 +34,20 @@ struct NetworkInterfaceInfo: Hashable {
     var broadcast: UInt32 { (address & netmask) | ~netmask }
     var prefix: Int { netmask.nonzeroBitCount }
 
+    /// Formats a host-order address as dotted quad.
     static func ipString(_ v: UInt32) -> String {
         "\(v >> 24 & 255).\(v >> 16 & 255).\(v >> 8 & 255).\(v & 255)"
     }
+
+    /// Parses a dotted-quad IPv4 address; nil for anything else (including IPv6 and hostnames).
     static func parseIP(_ s: String) -> UInt32? {
         let p = s.split(separator: ".").compactMap { UInt32($0) }
         guard p.count == 4, p.allSatisfy({ $0 < 256 }) else { return nil }
         return p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]
     }
 
+
+    /// The Mac's up, non-loopback IPv4 interfaces that lead to a real LAN.
     static func current() -> [NetworkInterfaceInfo] {
         var out: [NetworkInterfaceInfo] = []
         var ifap: UnsafeMutablePointer<ifaddrs>?
@@ -52,9 +61,15 @@ struct NetworkInterfaceInfo: Hashable {
                   let addr = i.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
                   let mask = i.pointee.ifa_netmask else { continue }
             let name = String(cString: i.pointee.ifa_name)
+            // Skip AirDrop/peer-to-peer (awdl, llw), internal (anpi), access point (ap) and tunnel
+            // (utun, gif, stf) interfaces, which don't lead to LAN machines worth scanning.
             if ["awdl", "llw", "anpi", "ap", "utun", "gif", "stf"].contains(where: { name.hasPrefix($0) }) { continue }
-            let a = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            let a = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
             if a >> 16 == 0xA9FE { continue } // link-local 169.254/16
             out.append(NetworkInterfaceInfo(name: name, address: a, netmask: m))
         }
@@ -62,16 +77,21 @@ struct NetworkInterfaceInfo: Hashable {
     }
 }
 
+// MARK: - Probing
+
 /// TCP connect probes and banner grabbing using non-blocking BSD sockets.
+/// Raw sockets let all of a host's ports be probed at once with a single `poll` call.
 enum PortProbe {
     private static let queue = DispatchQueue(label: "probe", qos: .userInitiated, attributes: .concurrent)
 
+    /// Returns the ports on `host` that accept a TCP connection within `timeout`.
     static func probe(host: String, ports: [Int], timeout: TimeInterval) async -> Set<Int> {
         await withCheckedContinuation { cont in
             queue.async { cont.resume(returning: probeSync(host: host, ports: ports, timeout: timeout)) }
         }
     }
 
+    /// Blocking version of `probe`: starts a non-blocking connect on every port, then polls them together.
     static func probeSync(host: String, ports: [Int], timeout: TimeInterval) -> Set<Int> {
         guard let ip = NetworkInterfaceInfo.parseIP(host) ?? resolveIPv4(host) else { return [] }
         var fds: [(Int32, Int)] = []
@@ -79,6 +99,7 @@ enum PortProbe {
             let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
             guard s >= 0 else { continue }
             var on: Int32 = 1
+            // Don't let a reset connection raise SIGPIPE and kill the app.
             setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             _ = fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK)
             var sa = sockaddr_in()
@@ -87,8 +108,11 @@ enum PortProbe {
             sa.sin_port = in_port_t(UInt16(port).bigEndian)
             sa.sin_addr.s_addr = ip.bigEndian
             let r = withUnsafePointer(to: &sa) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
+            // A non-blocking connect normally returns EINPROGRESS; the outcome arrives via poll.
             if r == 0 || errno == EINPROGRESS { fds.append((s, port)) } else { close(s) }
         }
         defer { for (s, _) in fds { close(s) } }
@@ -98,6 +122,7 @@ enum PortProbe {
         while !pending.isEmpty {
             let remaining = deadline.timeIntervalSinceNow
             if remaining <= 0 { break }
+            // A socket becomes writable once its connect finishes, successfully or not.
             var pfds = pending.map { pollfd(fd: $0.0, events: Int16(POLLOUT), revents: 0) }
             let n = poll(&pfds, nfds_t(pfds.count), Int32(remaining * 1000))
             if n <= 0 { break }
@@ -106,6 +131,7 @@ enum PortProbe {
                 if p.revents != 0 {
                     var err: Int32 = 0
                     var len = socklen_t(MemoryLayout<Int32>.size)
+                    // SO_ERROR tells a completed connect (0) from a refused or unreachable one.
                     getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &err, &len)
                     if err == 0 { open.insert(pending[i].1) }
                 } else {
@@ -117,13 +143,16 @@ enum PortProbe {
         return open
     }
 
+    /// Resolves a hostname to its first IPv4 address.
     static func resolveIPv4(_ host: String) -> UInt32? {
         var hints = addrinfo(ai_flags: 0, ai_family: AF_INET, ai_socktype: SOCK_STREAM, ai_protocol: 0,
                              ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(host, nil, &hints, &res) == 0, let r = res else { return nil }
         defer { freeaddrinfo(res) }
-        return r.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+        return r.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+            UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+        }
     }
 
     /// Reads the first line a server sends (SSH and RFB both speak first).
@@ -131,8 +160,10 @@ enum PortProbe {
         await withCheckedContinuation { cont in
             queue.async {
                 let s = BlockingSocket()
-                guard (try? s.connect(host: host, port: port, timeout: timeout)) != nil else { return cont.resume(returning: nil) }
-                // Use a dispatch timer to close the socket if no data arrives.
+                guard (try? s.connect(host: host, port: port, timeout: timeout)) != nil else {
+                    return cont.resume(returning: nil)
+                }
+                // The reads below block; closing the socket from a timer unblocks them if the server stays silent.
                 let timer = DispatchWorkItem { s.close() }
                 queue.asyncAfter(deadline: .now() + timeout * 2, execute: timer)
                 var bytes: [UInt8] = []
@@ -148,6 +179,7 @@ enum PortProbe {
         }
     }
 
+    /// Hostname from a PTR lookup via the system resolver, or nil if there's no record.
     static func reverseDNS(_ ip: String) async -> String? {
         await withCheckedContinuation { cont in
             queue.async {
@@ -159,6 +191,7 @@ enum PortProbe {
                 var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 let r = withUnsafePointer(to: &sa) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        // NI_NAMEREQD: fail rather than return the address itself as text.
                         getnameinfo($0, socklen_t(MemoryLayout<sockaddr_in>.size), &host, socklen_t(host.count), nil, 0, NI_NAMEREQD)
                     }
                 }
@@ -168,6 +201,10 @@ enum PortProbe {
     }
 }
 
+// MARK: - ARP and OS detection
+
+/// The Mac's ARP cache, which holds the MAC address of every LAN host the scan just talked to.
+/// MAC addresses are needed for Wake-on-LAN and for matching a machine whose DHCP address changed.
 enum ARPTable {
     /// Parses `arp -an` into IP → MAC.
     static func read() async -> [String: String] {
@@ -180,12 +217,14 @@ enum ARPTable {
             let ip = String(line[line.index(after: open)..<close])
             let rest = line[atRange.upperBound...]
             let mac = String(rest.prefix { $0 != " " })
+            // Skip unresolved entries and the broadcast address.
             guard mac.contains(":"), mac != "(incomplete)", mac != "ff:ff:ff:ff:ff:ff" else { continue }
             map[ip] = normalizeMAC(mac)
         }
         return map
     }
 
+    /// `arp` prints octets without leading zeros (`a:b:c:…`); pad them and lowercase so MACs compare equal.
     static func normalizeMAC(_ s: String) -> String {
         s.split(whereSeparator: { $0 == ":" || $0 == "-" })
             .map { $0.count == 1 ? "0\($0)" : String($0) }
@@ -193,10 +232,14 @@ enum ARPTable {
     }
 }
 
+/// Guesses a host's OS from its open ports and banners. Most specific evidence first: Apple's RFB version
+/// or ARD/AFP means a Mac; the SSH banner often names Windows or a Linux distro; then fall back to ports.
 enum OSFingerprint {
     static func classify(_ h: DiscoveredHost) -> (RemoteOS, String?) {
         let banner = (h.sshBanner ?? "").lowercased()
-        let distros = ["ubuntu", "debian", "raspbian", "fedora", "centos", "red hat", "rhel", "arch", "alpine", "suse", "freebsd", "synology"]
+        let distros = [
+            "ubuntu", "debian", "raspbian", "fedora", "centos", "red hat", "rhel", "arch", "alpine", "suse", "freebsd", "synology"
+        ]
         if h.rfbVersion == "003.889" || h.services.contains(.ard) || h.services.contains(.afp) {
             return (.macOS, nil)
         }
@@ -210,6 +253,10 @@ enum OSFingerprint {
     }
 }
 
+// MARK: - Scanner
+
+/// Sweeps the local subnets (or the user's custom ranges) for remote-access services, alongside a
+/// Bonjour browse, and merges what it finds into `MachineStore`. Publishes progress for the UI.
 @MainActor
 @Observable
 final class NetworkScanner {
@@ -224,6 +271,7 @@ final class NetworkScanner {
     private var task: Task<Void, Never>?
     private var bonjour: BonjourBrowser?
 
+    /// SSH, VNC (two displays), ARD, RDP, SMB and AFP.
     static let basePorts = [22, 5900, 5901, 3283, 3389, 445, 548]
 
     func cancel() {
@@ -233,21 +281,27 @@ final class NetworkScanner {
         statusText = String(localized: "Scan cancelled")
     }
 
+    /// Parses the custom ranges setting: single addresses, CIDR blocks (/16 to /32) and ranges such as
+    /// `10.0.0.10-10.0.0.60` or the shorthand `10.0.0.10-60`. Separated by commas, spaces or newlines.
     nonisolated static func parseRanges(_ text: String) -> [UInt32] {
         var out: [UInt32] = []
         for raw in text.split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == " " }) {
             let part = String(raw)
             if part.contains("/") {
                 let comps = part.split(separator: "/")
-                guard comps.count == 2, let base = NetworkInterfaceInfo.parseIP(String(comps[0])), let bits = Int(comps[1]), bits >= 16, bits <= 32 else { continue }
+                // Nothing bigger than a /16, to keep a typo from queueing millions of probes.
+                guard comps.count == 2, let base = NetworkInterfaceInfo.parseIP(String(comps[0])),
+                      let bits = Int(comps[1]), bits >= 16, bits <= 32 else { continue }
                 let mask: UInt32 = bits == 0 ? 0 : ~UInt32(0) << UInt32(32 - bits)
                 let net = base & mask
                 let count = UInt32(1) << UInt32(32 - bits)
+                // /31 and /32 have no network or broadcast address to skip.
                 if count <= 2 { out.append(base); continue }
                 for i in 1..<(count - 1) { out.append(net + i) }
             } else if part.contains("-") {
                 let comps = part.split(separator: "-")
                 guard comps.count == 2, let a = NetworkInterfaceInfo.parseIP(String(comps[0])) else { continue }
+                // The end may be a full address or just the last octet.
                 let b = NetworkInterfaceInfo.parseIP(String(comps[1])) ?? (UInt32(comps[1]).map { (a & 0xFFFFFF00) | $0 })
                 guard let b, b >= a, b - a < 65536 else { continue }
                 for v in a...b { out.append(v) }
@@ -258,6 +312,7 @@ final class NetworkScanner {
         return out
     }
 
+    /// Every host address on the Mac's own subnets (at most a /22 each), excluding the Mac itself.
     nonisolated static func defaultTargets() -> [UInt32] {
         var out: [UInt32] = []
         let ifaces = NetworkInterfaceInfo.current()
@@ -273,6 +328,7 @@ final class NetworkScanner {
         return Array(Set(out)).sorted()
     }
 
+    /// Starts a scan unless one is already running. Results are merged into `store` as they arrive.
     func start(settings: AppSettings, store: MachineStore) {
         guard !isScanning else { return }
         let custom = Self.parseRanges(settings.customRanges)
@@ -299,6 +355,8 @@ final class NetworkScanner {
                 host.bonjourName = found.name
                 host.services = found.services
                 if found.services.contains(.vnc) { host.vncPort = found.port == 5900 ? nil : found.port }
+                // Each Bonjour result carries one service; keep what's already known so the merge
+                // doesn't replace the machine's full service set with just this one.
                 if let existing = store.machines.first(where: { $0.address == found.address }) {
                     host.services.formUnion(existing.isOnline ? existing.services : [])
                     host.rfbVersion = existing.rfbVersion
@@ -316,6 +374,7 @@ final class NetworkScanner {
             var seen = Set<String>()
             await withTaskGroup(of: DiscoveredHost?.self) { group in
                 var iterator = targets.makeIterator()
+                // Keep at most `concurrency` hosts in flight, adding one as each finishes.
                 func addNext() -> Bool {
                     guard let ip = iterator.next() else { return false }
                     group.addTask { await Self.scanHost(ip, ports: ports, timeout: timeout) }
@@ -337,6 +396,7 @@ final class NetworkScanner {
             }
             guard let self, !Task.isCancelled else { return }
             self.statusText = String(localized: "Resolving hardware addresses…")
+            // The probes just filled the ARP cache, so this is the moment to read MAC addresses.
             let arp = await ARPTable.read()
             for (ip, mac) in arp { store.setMAC(address: ip, mac: mac) }
             // Give Bonjour a moment to finish resolving.
@@ -351,6 +411,8 @@ final class NetworkScanner {
         }
     }
 
+    /// Probes one address. Returns nil if no port answered; otherwise grabs SSH and RFB banners and a
+    /// hostname, and fingerprints the OS.
     nonisolated static func scanHost(_ ip: String, ports: [Int], timeout: TimeInterval) async -> DiscoveredHost? {
         let open = await PortProbe.probe(host: ip, ports: ports, timeout: timeout)
         guard !open.isEmpty else { return nil }
@@ -373,9 +435,11 @@ final class NetworkScanner {
         h.sshBanner = await sshBanner
         if let rfb = await rfbBanner, rfb.hasPrefix("RFB ") {
             h.rfbVersion = String(rfb.dropFirst(4))
+            // Apple's Screen Sharing answers with RFB 003.889.
             if h.rfbVersion == "003.889" { h.services.insert(.ard) }
         }
         var resolved = await name
+        // Home routers often have no PTR records; Macs and many Linux boxes still answer over mDNS.
         if resolved == nil { resolved = await MulticastDNS.reverseLookup(ip) }
         h.hostname = resolved.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }
         let (os, detail) = OSFingerprint.classify(h)
@@ -385,24 +449,30 @@ final class NetworkScanner {
     }
 }
 
+// MARK: - Multicast DNS
 
 /// Reverse lookup over multicast DNS (legacy unicast query to 224.0.0.251:5353),
 /// used when the regular resolver has no PTR record for a LAN address.
 enum MulticastDNS {
+    /// The `.local` name for `ip`, or nil if nothing answers within `timeout`.
     static func reverseLookup(_ ip: String, timeout: TimeInterval = 1.0) async -> String? {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async { cont.resume(returning: lookupSync(ip, timeout: timeout)) }
         }
     }
 
+    /// Sends one PTR query for `<reversed ip>.in-addr.arpa` and waits for the first answer.
     static func lookupSync(_ ip: String, timeout: TimeInterval) -> String? {
         let octets = ip.split(separator: ".")
         guard octets.count == 4 else { return nil }
+        // DNS header: arbitrary ID, no flags, one question, no other records.
         var q: [UInt8] = [0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
         for label in octets.reversed().map(String.init) + ["in-addr", "arpa"] {
             q.append(UInt8(label.utf8.count)); q += Array(label.utf8)
         }
-        q += [0, 0, 12, 0x80, 1] // PTR, class IN with unicast-response bit
+        // Root label, type PTR (12), class IN with the unicast-response (QU) bit set so the answer
+        // comes straight back to this socket instead of being multicast.
+        q += [0, 0, 12, 0x80, 1]
 
         let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard s >= 0 else { return nil }
@@ -415,19 +485,24 @@ enum MulticastDNS {
         sa.sin_port = UInt16(5353).bigEndian
         sa.sin_addr.s_addr = inet_addr("224.0.0.251")
         let sent = withUnsafePointer(to: &sa) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, q, q.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(s, q, q.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
         }
         guard sent == q.count else { return nil }
         var buf = [UInt8](repeating: 0, count: 1500)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let n = recv(s, &buf, buf.count, 0)
+            // Timeout, error, or nothing past the 12-byte header.
             if n <= 12 { return nil }
             if let name = parsePTR(Array(buf[0..<n])) { return name }
         }
         return nil
     }
 
+    /// Reads a DNS name at `offset`, following compression pointers, and moves `offset` past it.
+    /// Hops are capped so a malicious packet with a pointer loop can't hang the scan.
     private static func readName(_ p: [UInt8], _ offset: inout Int) -> String? {
         var labels: [String] = []
         var pos = offset
@@ -436,8 +511,10 @@ enum MulticastDNS {
         while pos < p.count {
             let len = Int(p[pos])
             if len == 0 { pos += 1; break }
+            // Top two bits set: a 14-bit pointer to a name elsewhere in the packet.
             if len & 0xC0 == 0xC0 {
                 guard pos + 1 < p.count, hops < 16 else { return nil }
+                // After a pointer the name ends here for the caller, wherever the pointer leads.
                 if !jumped { offset = pos + 2 }
                 pos = (len & 0x3F) << 8 | Int(p[pos + 1])
                 jumped = true; hops += 1
@@ -451,12 +528,15 @@ enum MulticastDNS {
         return labels.joined(separator: ".")
     }
 
+    /// Skips the question section and returns the target of the first PTR answer.
     static func parsePTR(_ p: [UInt8]) -> String? {
         let qd = Int(p[4]) << 8 | Int(p[5])
         let an = Int(p[6]) << 8 | Int(p[7])
         var off = 12
+        // Each question is a name followed by type and class (4 bytes).
         for _ in 0..<qd { guard readName(p, &off) != nil else { return nil }; off += 4 }
         for _ in 0..<an {
+            // Each answer: name, then type (2), class (2), TTL (4), data length (2), data.
             guard readName(p, &off) != nil, off + 10 <= p.count else { return nil }
             let type = Int(p[off]) << 8 | Int(p[off + 1])
             let rdlen = Int(p[off + 8]) << 8 | Int(p[off + 9])

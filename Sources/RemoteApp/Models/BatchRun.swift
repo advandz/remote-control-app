@@ -8,6 +8,9 @@
 import Foundation
 import Observation
 
+// MARK: - Power actions and presets
+
+/// A power or session action that can be sent to many machines over SSH.
 enum PowerAction: String, CaseIterable, Identifiable {
     case restart, shutdown, sleep, lockScreen, logOut
     var id: String { rawValue }
@@ -32,8 +35,11 @@ enum PowerAction: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Restart and shut down need root on macOS and Linux; the others run as the logged-in user.
     var needsRoot: Bool { self == .restart || self == .shutdown }
 
+    /// The shell command for this action on the given OS. Linux and unknown systems get systemd
+    /// commands with a classic fallback.
     func command(for os: RemoteOS) -> String {
         switch (self, os) {
         case (.restart, .windows): return "shutdown /r /t 0"
@@ -55,6 +61,7 @@ enum PowerAction: String, CaseIterable, Identifiable {
     }
 }
 
+/// A ready-made command offered in the Batch window, with Unix and Windows variants.
 struct CommandPreset: Identifiable {
     var id: String { title }
     var title: String
@@ -62,22 +69,47 @@ struct CommandPreset: Identifiable {
     var windows: String
 
     static let all: [CommandPreset] = [
-        .init(title: String(localized: "System info"), unix: "uname -a; (sw_vers 2>/dev/null || cat /etc/os-release 2>/dev/null | head -3)", windows: "systeminfo | findstr /B /C:\"OS Name\" /C:\"OS Version\" /C:\"System Model\""),
-        .init(title: String(localized: "Uptime"), unix: "uptime", windows: "powershell -NoProfile -Command \"(Get-Date) - (gcim Win32_OperatingSystem).LastBootUpTime\""),
+        .init(
+            title: String(localized: "System info"),
+            unix: "uname -a; (sw_vers 2>/dev/null || cat /etc/os-release 2>/dev/null | head -3)",
+            windows: "systeminfo | findstr /B /C:\"OS Name\" /C:\"OS Version\" /C:\"System Model\""
+        ),
+        .init(
+            title: String(localized: "Uptime"),
+            unix: "uptime",
+            windows: "powershell -NoProfile -Command \"(Get-Date) - (gcim Win32_OperatingSystem).LastBootUpTime\""
+        ),
         .init(title: String(localized: "Disk usage"), unix: "df -h", windows: "wmic logicaldisk get caption,freespace,size"),
         .init(title: String(localized: "Logged-in users"), unix: "who", windows: "query user"),
-        .init(title: String(localized: "Top processes"), unix: "ps aux | sort -nrk 3 | head -10", windows: "tasklist /FI \"CPUTIME gt 00:01:00\""),
-        .init(title: String(localized: "Network addresses"), unix: "ifconfig 2>/dev/null | grep 'inet ' || ip -4 addr", windows: "ipconfig"),
+        .init(
+            title: String(localized: "Top processes"),
+            unix: "ps aux | sort -nrk 3 | head -10",
+            windows: "tasklist /FI \"CPUTIME gt 00:01:00\""
+        ),
+        .init(
+            title: String(localized: "Network addresses"),
+            unix: "ifconfig 2>/dev/null | grep 'inet ' || ip -4 addr",
+            windows: "ipconfig"
+        ),
         .init(title: String(localized: "Software updates (macOS)"), unix: "softwareupdate -l", windows: "echo Not applicable"),
-        .init(title: String(localized: "Package updates (Debian/Ubuntu)"), unix: "apt list --upgradable 2>/dev/null | head -30", windows: "echo Not applicable")
+        .init(
+            title: String(localized: "Package updates (Debian/Ubuntu)"),
+            unix: "apt list --upgradable 2>/dev/null | head -30",
+            windows: "echo Not applicable"
+        )
     ]
 }
 
+// MARK: - Batch run
+
+/// One batch job across several machines: tracks per-host status and output, and runs the work
+/// with bounded concurrency so a large fleet doesn't open hundreds of SSH sessions at once.
 @MainActor
 @Observable
 final class BatchRun: Identifiable {
     enum Status: Equatable { case pending, running, success, failed(String), cancelled }
 
+    /// Progress and output for one machine in the run.
     struct HostResult: Identifiable {
         var id: UUID { machine.id }
         var machine: Machine
@@ -100,6 +132,7 @@ final class BatchRun: Identifiable {
         results = machines.map { HostResult(machine: $0) }
     }
 
+    /// Hosts that have finished, whatever the outcome.
     var completed: Int { results.filter { $0.status != .pending && $0.status != .running }.count }
     var succeeded: Int { results.filter { $0.status == .success }.count }
 
@@ -130,6 +163,7 @@ final class BatchRun: Identifiable {
         }
     }
 
+    /// Runs the command on one machine and records the outcome.
     private func runOne(_ m: Machine, asRoot: Bool, timeout: TimeInterval, commandFor: (Machine) -> String?) async {
         guard let cmd = commandFor(m) else {
             update(m.id) { $0.status = .failed(String(localized: "Not supported for \(m.os.label)")) }
@@ -144,7 +178,8 @@ final class BatchRun: Identifiable {
         let result = await SSHService.run(machine: m, command: cmd, asRoot: asRoot, timeout: timeout) { chunk in
             Task { @MainActor [weak self] in self?.update(id) { $0.output += chunk } }
         }
-        // Let streamed chunks land before finalizing.
+        // Output chunks are delivered via separate main-actor tasks; give them a moment to land
+        // so the final status isn't written before the last of the output.
         try? await Task.sleep(for: .milliseconds(50))
         update(id) {
             $0.finished = Date()
@@ -152,13 +187,17 @@ final class BatchRun: Identifiable {
             if $0.output.isEmpty { $0.output = result.combined }
             if result.timedOut { $0.status = .failed(String(localized: "Timed out")) }
             else if result.exitCode == 0 { $0.status = .success }
+            // OpenSSH exits with 255 when the connection itself fails.
             else if result.exitCode == 255 { $0.status = .failed(String(localized: "SSH connection failed")) }
             else { $0.status = .failed(String(localized: "Exit code \(Int(result.exitCode))")) }
         }
     }
 
     /// Runs an arbitrary async operation per host (used for WOL, file copies, curtain…).
-    func startCustom(concurrency: Int = 8, operation: @escaping @MainActor (Machine, @escaping @Sendable (String) -> Void) async throws -> Void) {
+    func startCustom(
+        concurrency: Int = 8,
+        operation: @escaping @MainActor (Machine, @escaping @Sendable (String) -> Void) async throws -> Void
+    ) {
         isRunning = true
         let machines = results.map(\.machine)
         task = Task {
@@ -170,7 +209,9 @@ final class BatchRun: Identifiable {
                         let id = m.id
                         self.update(id) { $0.status = .running; $0.started = Date() }
                         do {
-                            try await operation(m) { chunk in Task { @MainActor [weak self] in self?.update(id) { $0.output += chunk } } }
+                            try await operation(m) { chunk in
+                                Task { @MainActor [weak self] in self?.update(id) { $0.output += chunk } }
+                            }
                             self.update(id) { $0.status = .success; $0.finished = Date() }
                         } catch {
                             self.update(id) { $0.status = .failed(error.localizedDescription); $0.finished = Date() }
@@ -185,6 +226,7 @@ final class BatchRun: Identifiable {
         }
     }
 
+    /// Cancels the run; `start` then marks hosts that never started as cancelled.
     func cancel() {
         task?.cancel()
         isRunning = false

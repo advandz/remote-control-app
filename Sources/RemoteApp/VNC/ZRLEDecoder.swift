@@ -8,6 +8,7 @@
 import Foundation
 import zlib
 
+/// Failures while decoding ZRLE data.
 enum ZRLEError: LocalizedError {
     case inflate(Int32)
     case truncated
@@ -23,10 +24,13 @@ enum ZRLEError: LocalizedError {
 final class ZRLEDecoder {
     private var stream = z_stream()
     private var initialized = false
+    /// Reused inflate output buffer.
     private var out = [UInt8]()
 
     deinit { if initialized { inflateEnd(&stream) } }
 
+    /// Inflates one rectangle's compressed data. The zlib state carries over from the
+    /// previous rectangle, as the protocol requires, so a fresh stream is never started.
     private func inflateAll(_ input: [UInt8]) throws -> [UInt8] {
         if !initialized {
             let r = inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
@@ -40,6 +44,8 @@ final class ZRLEDecoder {
         try input.withUnsafeMutableBufferPointer { inBuf in
             stream.next_in = inBuf.baseAddress
             stream.avail_in = uInt(inBuf.count)
+            // Keep inflating while input remains or the output buffer filled up completely.
+            // Z_BUF_ERROR just means "no progress possible right now", not a failure.
             repeat {
                 let produced: Int = try out.withUnsafeMutableBufferPointer { outBuf in
                     stream.next_out = outBuf.baseAddress
@@ -55,6 +61,8 @@ final class ZRLEDecoder {
         return result
     }
 
+    /// Reads one ZRLE rectangle (u32 length + zlib data) and draws it into `fb`.
+    /// The data is a sequence of 64×64 tiles, each starting with a subencoding byte.
     func decode(socket: BlockingSocket, fb: Framebuffer, x rx: Int, y ry: Int, w rw: Int, h rh: Int) throws {
         let length = Int(try socket.u32())
         let compressed = try socket.readBytes(length)
@@ -66,12 +74,14 @@ final class ZRLEDecoder {
             defer { p += 1 }
             return data[p]
         }
+        /// CPIXEL: with our 32bpp / depth-24 format ZRLE sends only 3 bytes per pixel (B, G, R).
         @inline(__always) func cpixel() throws -> UInt32 {
             guard p + 3 <= data.count else { throw ZRLEError.truncated }
             let v = UInt32(data[p]) | UInt32(data[p + 1]) << 8 | UInt32(data[p + 2]) << 16 | 0xFF000000
             p += 3
             return v
         }
+        /// Run length is 1 + the sum of bytes, continuing while a byte is 255.
         func runLength() throws -> Int {
             var len = 1
             while true {
@@ -97,6 +107,7 @@ final class ZRLEDecoder {
                 case 1: // solid
                     fb.fill(x: ox, y: oy, w: tw, h: th, color: try cpixel())
                 case 2...16: // packed palette
+                    // Indices use 1, 2 or 4 bits, most significant first; each row starts on a new byte.
                     let n = Int(sub)
                     for i in 0..<n { palette[i] = try cpixel() }
                     let bits = n == 2 ? 1 : (n <= 4 ? 2 : 4)
@@ -112,7 +123,7 @@ final class ZRLEDecoder {
                             if shift == 8 { continue }
                         }
                     }
-                case 128: // plain RLE
+                case 128: // plain RLE: (pixel, run length) pairs
                     var i = 0
                     let total = tw * th
                     while i < total {
@@ -122,6 +133,8 @@ final class ZRLEDecoder {
                         i += len
                     }
                 case 130...255: // palette RLE
+                    // Palette of (sub - 128) colours, then index bytes; the top bit marks
+                    // a run (followed by a run length), otherwise it's a single pixel.
                     let n = Int(sub) - 128
                     for i in 0..<n { palette[i] = try cpixel() }
                     var i = 0
@@ -134,6 +147,7 @@ final class ZRLEDecoder {
                         i += len
                     }
                 default:
+                    // 17–127 and 129 are undefined subencodings; treat them as corrupt data.
                     throw ZRLEError.truncated
                 }
                 tx += 64

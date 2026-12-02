@@ -33,6 +33,7 @@ struct AppVersion: Comparable, CustomStringConvertible {
         components + Array(repeating: 0, count: max(0, count - components.count))
     }
 
+    // Missing components count as zero, so 1.2 == 1.2.0.
     static func < (a: AppVersion, b: AppVersion) -> Bool {
         let n = max(a.components.count, b.components.count)
         return a.padded(to: n).lexicographicallyPrecedes(b.padded(to: n))
@@ -58,6 +59,7 @@ struct AppVersion: Comparable, CustomStringConvertible {
 
 // MARK: - GitHub
 
+/// A newer release found on GitHub.
 struct AvailableUpdate {
     let version: AppVersion
     let tag: String
@@ -69,6 +71,7 @@ struct AvailableUpdate {
     let pageURL: URL
 }
 
+/// Why an update check or install failed, with a user-facing description.
 enum UpdateError: LocalizedError {
     case server(Int)
     case invalidDownload(String)
@@ -82,6 +85,7 @@ enum UpdateError: LocalizedError {
     }
 }
 
+/// The parts of the GitHub API's tag and release JSON that the updater reads.
 private struct GitHubTag: Decodable { let name: String }
 
 private struct GitHubRelease: Decodable {
@@ -137,6 +141,7 @@ final class Updater: NSObject {
         }
     }
 
+    /// Runs an automatic check if the last one was more than a day ago.
     private func checkIfDue() {
         let defaults = UserDefaults.standard
         let last = defaults.double(forKey: "lastUpdateCheck")
@@ -146,10 +151,12 @@ final class Updater: NSObject {
 
     // MARK: Checking
 
+    /// Menu action: always reports the result, even when there's nothing new.
     @objc func checkForUpdates(_ sender: Any?) {
         check(userInitiated: true)
     }
 
+    /// Looks for a newer release. Automatic checks stay silent unless there's an update to offer.
     func check(userInitiated: Bool) {
         if let installer {
             installer.bringToFront()
@@ -183,6 +190,7 @@ final class Updater: NSObject {
         }
     }
 
+    /// Finds the highest version tag, then its release for notes and the signed disk image.
     private func fetchNewestUpdate() async throws -> AvailableUpdate? {
         let tags: [GitHubTag] = try await get("tags?per_page=100")
         guard let newest = AppVersion.newest(in: tags.map(\.name)) else { return nil }
@@ -192,7 +200,9 @@ final class Updater: NSObject {
         let testing = feedOverride != nil
         let dmgAsset = release?.assets.first { $0.name.lowercased().hasSuffix(".dmg") }
         let dmg = dmgAsset?.browserDownloadURL
-        let sig = dmgAsset.flatMap { dmgAsset in release?.assets.first { $0.name == dmgAsset.name + ".sig" } }?.browserDownloadURL
+        let sig = dmgAsset.flatMap { dmgAsset in
+            release?.assets.first { $0.name == dmgAsset.name + ".sig" }
+        }?.browserDownloadURL
         let page = release?.htmlURL
             ?? URL(string: "https://github.com/\(Self.repository)/releases/tag/\(encodedTag)")!
 
@@ -200,12 +210,14 @@ final class Updater: NSObject {
             version: newest.version,
             tag: newest.tag,
             notes: release?.body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            // URLs from the API response are only used if they point at GitHub.
             downloadURL: dmg.map { Self.isTrusted($0, testing: testing) } == true ? dmg : nil,
             signatureURL: sig.map { Self.isTrusted($0, testing: testing) } == true ? sig : nil,
             pageURL: page
         )
     }
 
+    /// GETs and decodes a GitHub REST API path relative to the feed base.
     private func get<T: Decodable>(_ path: String) async throws -> T {
         guard let url = URL(string: "\(feedBase)/\(path)") else { throw UpdateError.server(0) }
         var request = URLRequest(url: url, timeoutInterval: 20)
@@ -265,6 +277,7 @@ final class Updater: NSObject {
         }
     }
 
+    /// Starts the download-and-install flow, keeping the installer alive until it finishes or fails.
     private func install(_ update: AvailableUpdate) {
         let installer = UpdateInstaller(update: update)
         installer.onFailure = { [weak self] error in
@@ -349,8 +362,10 @@ final class Updater: NSObject {
 
 @MainActor
 @Observable
+/// Observable state for the install progress window.
 private final class InstallProgress {
     var message = ""
+    /// Download progress from 0 to 1; nil shows an indeterminate bar.
     var fraction: Double? = 0
     var canCancel = true
 }
@@ -385,6 +400,7 @@ final class UpdateInstaller: NSObject {
         return fm.isWritableFile(atPath: app.deletingLastPathComponent().path) && fm.isWritableFile(atPath: path)
     }
 
+    /// Shows the progress window, fetches the signature, then downloads the image.
     func start() {
         guard let url = update.downloadURL, let signatureURL = update.signatureURL else { return }
         showWindow()
@@ -406,11 +422,13 @@ final class UpdateInstaller: NSObject {
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("RemoteControl/\(AppVersion.current)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
+        // A real signature is under 100 bytes; refuse anything large.
         guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 1024,
               let text = String(data: data, encoding: .utf8) else { throw UpdateError.server(0) }
         return text
     }
 
+    /// Downloads the disk image into the work directory, reporting progress to the window.
     private func beginDownload(_ url: URL) {
         try? FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
         let destination = workDirectory.appendingPathComponent("Remote-Control-\(update.version).dmg")
@@ -442,6 +460,7 @@ final class UpdateInstaller: NSObject {
         task.resume()
     }
 
+    /// Brings the progress window forward, e.g. when the user checks again mid-install.
     func bringToFront() {
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
@@ -457,6 +476,7 @@ final class UpdateInstaller: NSObject {
         observation = nil
         switch result {
         case .failure(let error):
+            // A cancelled download was already cleaned up by `cancel()`.
             if (error as? URLError)?.code == .cancelled { return }
             fail(error)
         case .success(let dmg):
@@ -469,6 +489,7 @@ final class UpdateInstaller: NSObject {
             let version = update.version
             let work = workDirectory
             let signature = signature
+            // Verifying, mounting and copying block, so they run off the main actor.
             Task.detached {
                 do {
                     let staged = try Self.stage(dmg: dmg, work: work, version: version, bundleID: bundleID,
@@ -496,6 +517,8 @@ final class UpdateInstaller: NSObject {
 
         let apps = (try FileManager.default.contentsOfDirectory(at: mountPoint, includingPropertiesForKeys: nil))
             .filter { $0.pathExtension == "app" }
+        // The image must hold this same app (bundle ID), at exactly the advertised version, with an
+        // intact code signature. The Ed25519 check above is the real gate; these catch mix-ups.
         guard let app = apps.first, let bundle = Bundle(url: app), bundle.bundleIdentifier == bundleID else {
             throw UpdateError.invalidDownload(String(localized: "The downloaded disk image doesn't contain Remote Control."))
         }
@@ -511,6 +534,7 @@ final class UpdateInstaller: NSObject {
             throw UpdateError.invalidDownload(String(localized: "The downloaded app's code signature isn't valid."))
         }
 
+        // A hidden sibling of the installed app; ditto keeps the bundle's permissions and extended attributes.
         let staged = target.deletingLastPathComponent()
             .appendingPathComponent(".\(target.deletingPathExtension().lastPathComponent)-update.app")
         try? FileManager.default.removeItem(at: staged)
@@ -538,6 +562,9 @@ final class UpdateInstaller: NSObject {
         }
     }
 
+    /// Arguments: the app's PID, the installed app path, the staged app path. Waits up to five minutes
+    /// for the app to quit, swaps the bundles keeping a backup until the swap succeeds, re-registers the
+    /// app and its extensions with Launch Services, and relaunches it.
     private static let installScript = """
     #!/bin/sh
     # Replaces Remote Control.app once the running copy has quit, then relaunches it.
@@ -562,6 +589,7 @@ final class UpdateInstaller: NSObject {
     open "$TARGET"
     """
 
+    /// Runs a command-line tool to completion, throwing if it exits non-zero. Output is discarded.
     nonisolated private static func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
@@ -577,11 +605,13 @@ final class UpdateInstaller: NSObject {
         }
     }
 
+    /// Closes the window, removes the work directory and reports the error.
     private func fail(_ error: Error) {
         finish()
         onFailure?(error)
     }
 
+    /// Closes the window and removes downloaded files.
     private func finish() {
         observation = nil
         window?.close()
@@ -591,6 +621,7 @@ final class UpdateInstaller: NSObject {
 
     // MARK: Window
 
+    /// A small titled window with no close button; the only way out is Cancel (while downloading).
     private func showWindow() {
         let view = UpdateProgressView(progress: progress) { [weak self] in self?.cancel() }
         let hosting = NSHostingController(rootView: view)
@@ -606,6 +637,7 @@ final class UpdateInstaller: NSObject {
     }
 }
 
+/// The progress window's content: app icon, status message, progress bar and Cancel.
 private struct UpdateProgressView: View {
     let progress: InstallProgress
     let cancel: () -> Void

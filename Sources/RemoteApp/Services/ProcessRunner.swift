@@ -7,11 +7,13 @@
 
 import Foundation
 
+/// The outcome of a finished process.
 struct ProcessResult {
     var exitCode: Int32
     var stdout: String
     var stderr: String
     var timedOut = false
+    /// stdout followed by stderr, with a newline between them if stdout didn't end with one.
     var combined: String {
         [stdout, stderr].filter { !$0.isEmpty }.joined(separator: stdout.hasSuffix("\n") || stdout.isEmpty ? "" : "\n")
     }
@@ -25,16 +27,20 @@ final class ProcessRunner: @unchecked Sendable {
     private var err = Data()
     private var didTimeOut = false
 
+    /// Runs `path` with `args` and returns once it exits. `onOutput` receives stdout and stderr chunks as they
+    /// arrive (on a background queue). A `timeout` of 0 means no limit.
     static func run(_ path: String, _ args: [String], environment: [String: String]? = nil, stdin: String? = nil,
                     timeout: TimeInterval = 60, onOutput: (@Sendable (String) -> Void)? = nil) async -> ProcessResult {
         let runner = ProcessRunner()
         return await runner.execute(path, args, environment: environment, stdin: stdin, timeout: timeout, onOutput: onOutput)
     }
 
+    /// Terminates the process if it's still running.
     func cancel() {
         if process.isRunning { process.terminate() }
     }
 
+    /// Instance form of `run`; cancelling the calling task terminates the process.
     func execute(_ path: String, _ args: [String], environment: [String: String]?, stdin: String?,
                  timeout: TimeInterval, onOutput: (@Sendable (String) -> Void)?) async -> ProcessResult {
         await withTaskCancellationHandler {
@@ -65,6 +71,8 @@ final class ProcessRunner: @unchecked Sendable {
                     self.lock.withLock { self.didTimeOut = true }
                     self.cancel()
                 }
+                // Stop the readability handlers and drain whatever is left in the pipes, so output written
+                // just before exit isn't lost.
                 process.terminationHandler = { [weak self] p in
                     timer.cancel()
                     outPipe.fileHandleForReading.readabilityHandler = nil
@@ -86,6 +94,7 @@ final class ProcessRunner: @unchecked Sendable {
                 do {
                     try process.run()
                     if let stdin { inPipe.fileHandleForWriting.write(Data(stdin.utf8)) }
+                    // Always close stdin so a tool waiting for input sees EOF instead of hanging.
                     try? inPipe.fileHandleForWriting.close()
                     if timeout > 0 { DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer) }
                 } catch {

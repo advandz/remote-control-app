@@ -8,16 +8,19 @@
 import SwiftUI
 import SwiftTerm
 
+/// Observable state of one SSH terminal session, shared between the window and the terminal view.
 @MainActor
 @Observable
 final class TerminalSessionModel {
     var title: String
     var running = false
     var exitCode: Int32?
+    /// Bumped to reconnect: the terminal view is keyed on it, so SwiftUI rebuilds it and starts a fresh ssh process.
     var generation = 0
     init(title: String) { self.title = title }
 }
 
+/// Window hosting an interactive SSH session to one machine, with a reconnect overlay once it ends.
 struct TerminalWindow: View {
     var machine: Machine
     @State private var model: TerminalSessionModel
@@ -55,12 +58,18 @@ struct TerminalWindow: View {
         .navigationSubtitle(Text(verbatim: "ssh \(SSHService.target(for: machine).destination)"))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { model.exitCode = nil; model.generation += 1 } label: { Label("Reconnect", systemImage: "arrow.clockwise") }
+                Button {
+                    model.exitCode = nil
+                    model.generation += 1
+                } label: {
+                    Label("Reconnect", systemImage: "arrow.clockwise")
+                }
             }
         }
     }
 }
 
+/// Bridges SwiftTerm's `LocalProcessTerminalView` into SwiftUI and runs the system `ssh` inside it.
 struct SSHTerminalView: NSViewRepresentable {
     var machine: Machine
     var model: TerminalSessionModel
@@ -75,27 +84,39 @@ struct SSHTerminalView: NSViewRepresentable {
         tv.nativeForegroundColor = .textColor
         let t = SSHService.target(for: machine)
         let args = SSHService.interactiveArgs(t)
-        tv.startProcess(executable: SSHService.sshPath, args: args, environment: SSHService.environmentArray(t), execName: "ssh")
+        tv.startProcess(
+            executable: SSHService.sshPath,
+            args: args,
+            environment: SSHService.environmentArray(t),
+            execName: "ssh"
+        )
         model.running = true
+        // The view has no window yet; wait a turn so it can take keyboard focus once it's installed.
         DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
         return tv
     }
 
     func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {}
 
+    /// Kills the ssh process when the window closes or the view is rebuilt for a reconnect.
     static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: Coordinator) {
         nsView.terminate()
     }
 
+    /// Receives SwiftTerm's process callbacks and forwards title and exit status to the model.
     final class Coordinator: NSObject, LocalProcessTerminalViewDelegate {
         let model: TerminalSessionModel
         init(model: TerminalSessionModel) { self.model = model }
 
         func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
+
         func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+            // SwiftTerm may call delegates off the main actor; hop over before touching the model.
             Task { @MainActor in if !title.isEmpty { self.model.title = title } }
         }
+
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+
         func processTerminated(source: TerminalView, exitCode: Int32?) {
             Task { @MainActor in
                 self.model.running = false

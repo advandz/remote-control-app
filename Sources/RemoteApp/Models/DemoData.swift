@@ -12,6 +12,7 @@ import Foundation
 enum DemoData {
     static let isEnabled = CommandLine.arguments.contains("--demo")
 
+    /// The demo fleet: a mix of Macs, Linux and Windows machines, some offline or unsaved.
     static var machines: [Machine] {
         let now = Date()
         func m(_ name: String, _ address: String, _ os: RemoteOS, _ detail: String?, _ services: ServiceSet,
@@ -38,9 +39,10 @@ enum DemoData {
             m("Ubuntu Web Server", "10.0.1.40", .linux, "Ubuntu", [.vnc, .ssh], mac: "a2:3c:5e:10:40:05", group: "Servers"),
             m("Debian NAS", "10.0.1.41", .linux, "Debian", [.ssh, .smb], mac: "a2:3c:5e:10:41:06", group: "Servers"),
             m("Fedora Dev Box", "10.0.1.42", .linux, "Fedora", [.vnc, .ssh], mac: "a2:3c:5e:10:42:07", group: nil),
-            m("Front Desk PC", "10.0.1.50", .windows, "OpenSSH for Windows", [.vnc, .ssh, .rdp, .smb], mac: "a2:3c:5e:10:50:08", group: "Office"),
-            m("Accounts Workstation", "10.0.1.51", .windows, "OpenSSH for Windows", [.vnc, .ssh, .rdp], mac: "a2:3c:5e:10:51:09", group: "Office",
-              online: false, seen: 26 * 3600),
+            m("Front Desk PC", "10.0.1.50", .windows, "OpenSSH for Windows", [.vnc, .ssh, .rdp, .smb],
+              mac: "a2:3c:5e:10:50:08", group: "Office"),
+            m("Accounts Workstation", "10.0.1.51", .windows, "OpenSSH for Windows", [.vnc, .ssh, .rdp],
+              mac: "a2:3c:5e:10:51:09", group: "Office", online: false, seen: 26 * 3600),
             m("Reception MacBook Air", "10.0.1.52", .macOS, "macOS", [.ard, .vnc], mac: "a2:3c:5e:10:52:0a", group: "Office"),
             m("Raspberry Pi Kiosk", "10.0.1.60", .linux, "Raspbian", [.vnc, .ssh], mac: "a2:3c:5e:10:60:0b", group: nil, saved: false),
         ]

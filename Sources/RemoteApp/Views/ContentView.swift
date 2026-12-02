@@ -7,52 +7,107 @@
 
 import SwiftUI
 
+// MARK: - Machine actions
+
 /// Shared actions on a set of machines (toolbar, context menus, inspector).
 @MainActor
 struct MachineActions {
     let store: MachineStore
     let openWindow: OpenWindowAction
 
+    /// Opens a control window for each machine that offers Screen Sharing.
     func control(_ ms: [Machine]) {
-        for m in ms.filter(\.canScreenShare).prefix(8) { openWindow(id: "screen", value: ScreenRequest(machineID: m.id, observe: false)) }
-        if ms.allSatisfy({ !$0.canScreenShare }) { ToastCenter.shared.show(String(localized: "Screen Sharing isn't available on the selection"), error: true) }
+        // Capped at eight so a large selection can't flood the screen with windows.
+        for m in ms.filter(\.canScreenShare).prefix(8) {
+            openWindow(id: "screen", value: ScreenRequest(machineID: m.id, observe: false))
+        }
+        if ms.allSatisfy({ !$0.canScreenShare }) {
+            ToastCenter.shared.show(String(localized: "Screen Sharing isn't available on the selection"), error: true)
+        }
     }
+
+    /// Observes one machine full size, or several in a multiview window.
     func observe(_ ms: [Machine]) {
         let vnc = ms.filter(\.canScreenShare)
-        guard !vnc.isEmpty else { ToastCenter.shared.show(String(localized: "Screen Sharing isn't available on the selection"), error: true); return }
-        if vnc.count == 1 { openWindow(id: "screen", value: ScreenRequest(machineID: vnc[0].id, observe: true)) }
-        else { openWindow(id: "multiview", value: vnc.map(\.id)) }
+        guard !vnc.isEmpty else {
+            ToastCenter.shared.show(String(localized: "Screen Sharing isn't available on the selection"), error: true)
+            return
+        }
+        if vnc.count == 1 {
+            openWindow(id: "screen", value: ScreenRequest(machineID: vnc[0].id, observe: true))
+        } else {
+            openWindow(id: "multiview", value: vnc.map(\.id))
+        }
     }
+
+    /// Opens a multiview window for the machines that offer Screen Sharing.
     func multiview(_ ms: [Machine]) {
         let vnc = ms.filter(\.canScreenShare)
-        guard !vnc.isEmpty else { ToastCenter.shared.show(String(localized: "Select computers with Screen Sharing"), error: true); return }
+        guard !vnc.isEmpty else {
+            ToastCenter.shared.show(String(localized: "Select computers with Screen Sharing"), error: true)
+            return
+        }
         openWindow(id: "multiview", value: vnc.map(\.id))
     }
+
+    /// Opens an SSH terminal for each machine that offers SSH (at most eight, like `control`).
     func terminal(_ ms: [Machine]) {
         for m in ms.filter(\.canSSH).prefix(8) { openWindow(id: "terminal", value: m.id) }
-        if ms.allSatisfy({ !$0.canSSH }) { ToastCenter.shared.show(String(localized: "SSH isn't available on the selection"), error: true) }
+        if ms.allSatisfy({ !$0.canSSH }) {
+            ToastCenter.shared.show(String(localized: "SSH isn't available on the selection"), error: true)
+        }
     }
+
+    /// Opens the batch window to compose a command for the machines.
     func runCommand(_ ms: [Machine]) { openWindow(id: "batch", value: BatchRequest(ids: ms.map(\.id), mode: .command)) }
+
+    /// Opens the batch window and runs a power action right away (callers confirm first).
     func power(_ ms: [Machine], _ action: PowerAction) {
         openWindow(id: "batch", value: BatchRequest(ids: ms.map(\.id), mode: .power(action.rawValue)))
     }
+
+    /// Opens the batch window and turns curtain mode on or off.
     func curtain(_ ms: [Machine], on: Bool) {
         openWindow(id: "batch", value: BatchRequest(ids: ms.map(\.id), mode: .curtain(on)))
     }
+
+    /// Opens the file transfer window for the machines.
     func files(_ ms: [Machine]) { openWindow(id: "files", value: ms.map(\.id)) }
 
+    /// Sends Wake-on-LAN packets and reports how many were sent and which machines lack a MAC address.
     func wake(_ ms: [Machine]) {
         var sent = 0, missing = 0
         for m in ms {
             guard let mac = m.macAddress else { missing += 1; continue }
-            do { try WakeOnLAN.wake(mac: mac, lastKnownAddress: m.address); sent += 1 }
-            catch { ToastCenter.shared.show(error.localizedDescription, error: true) }
+            do {
+                try WakeOnLAN.wake(mac: mac, lastKnownAddress: m.address)
+                sent += 1
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription, error: true)
+            }
         }
-        if sent > 0 { ToastCenter.shared.show(sent == 1 ? String(localized: "Sent Wake-on-LAN to 1 computer") : String(localized: "Sent Wake-on-LAN to \(sent) computers"), symbol: "sun.max") }
-        if missing > 0 { ToastCenter.shared.show(missing == 1 ? String(localized: "1 computer has no known MAC address") : String(localized: "\(missing) computers have no known MAC address"), error: true) }
+        if sent > 0 {
+            ToastCenter.shared.show(
+                sent == 1
+                    ? String(localized: "Sent Wake-on-LAN to 1 computer")
+                    : String(localized: "Sent Wake-on-LAN to \(sent) computers"),
+                symbol: "sun.max"
+            )
+        }
+        if missing > 0 {
+            ToastCenter.shared.show(
+                missing == 1
+                    ? String(localized: "1 computer has no known MAC address")
+                    : String(localized: "\(missing) computers have no known MAC address"),
+                error: true
+            )
+        }
     }
 }
 
+// MARK: - Main window
+
+/// The main window: sidebar of filters, the machine table, scan status and the inspector.
 struct ContentView: View {
     @Environment(MachineStore.self) private var store
     @Environment(AppSettings.self) private var settings
@@ -63,11 +118,13 @@ struct ContentView: View {
     @State private var showInspector = false
     @State private var showAdd = false
     @State private var credentialTarget: CredentialTarget?
+    /// Power action awaiting confirmation; non-nil shows the confirmation dialog.
     @State private var pendingPower: PowerAction?
     @State private var sortOrder = [KeyPathComparator(\Machine.address, comparator: IPComparator())]
 
     private var actions: MachineActions { MachineActions(store: store, openWindow: openWindow) }
     private var selected: [Machine] { store.machines.filter { selection.contains($0.id) } }
+    /// Machines matching the sidebar filter and search, in table sort order.
     private var visible: [Machine] { store.filtered(sidebar, search: search).sorted(using: sortOrder) }
 
     var body: some View {
@@ -76,16 +133,25 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 190, ideal: 225)
         } detail: {
             ZStack(alignment: .bottom) {
-                MachineTable(machines: visible, selection: $selection, sortOrder: $sortOrder,
-                             actions: actions, credentialTarget: $credentialTarget, pendingPower: $pendingPower)
-                    .overlay {
-                        if visible.isEmpty { emptyState }
-                    }
+                MachineTable(
+                    machines: visible,
+                    selection: $selection,
+                    sortOrder: $sortOrder,
+                    actions: actions,
+                    credentialTarget: $credentialTarget,
+                    pendingPower: $pendingPower
+                )
+                .overlay {
+                    if visible.isEmpty { emptyState }
+                }
+                // The pill stays after a scan to show its result; its close button then just dismisses it.
                 if store.scanner.isScanning || !store.scanner.statusText.isEmpty {
-                    GlassStatusPill(text: store.scanner.statusText,
-                                    progress: store.scanner.isScanning ? store.scanner.progress : nil,
-                                    systemImage: store.scanner.isScanning ? "dot.radiowaves.left.and.right" : "checkmark.circle",
-                                    onCancel: store.scanner.isScanning ? { store.scanner.cancel() } : { store.scanner.statusText = "" })
+                    GlassStatusPill(
+                        text: store.scanner.statusText,
+                        progress: store.scanner.isScanning ? store.scanner.progress : nil,
+                        systemImage: store.scanner.isScanning ? "dot.radiowaves.left.and.right" : "checkmark.circle",
+                        onCancel: store.scanner.isScanning ? { store.scanner.cancel() } : { store.scanner.statusText = "" }
+                    )
                         .padding(.bottom, 18)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -102,24 +168,41 @@ struct ContentView: View {
         .toolbar { toolbar }
         .sheet(isPresented: $showAdd) { AddMachineSheet() }
         .sheet(item: $credentialTarget) { t in CredentialsSheet(target: t) }
-        .confirmationDialog(pendingPower.map { selected.count == 1 ? String(localized: "\($0.title) 1 computer?") : String(localized: "\($0.title) \(selected.count) computers?") } ?? "",
-                            isPresented: Binding(get: { pendingPower != nil }, set: { if !$0 { pendingPower = nil } })) {
+        .confirmationDialog(
+            pendingPower.map {
+                selected.count == 1
+                    ? String(localized: "\($0.title) 1 computer?")
+                    : String(localized: "\($0.title) \(selected.count) computers?")
+            } ?? "",
+            isPresented: Binding(get: { pendingPower != nil }, set: { if !$0 { pendingPower = nil } })
+        ) {
             if let p = pendingPower {
-                Button(p.title, role: .destructive) { actions.power(selected, p); pendingPower = nil }
+                Button(p.title, role: .destructive) {
+                    actions.power(selected, p)
+                    pendingPower = nil
+                }
             }
         } message: {
             Text("Runs over SSH. Restart and Shut Down need administrator rights (sudo on macOS and Linux).")
         }
+        // First launch has nothing saved, so scan; otherwise just re-check the known machines.
         .task {
-            if store.machines.isEmpty { store.startScan(settings: settings) }
-            else { await store.refreshStatus() }
+            if store.machines.isEmpty {
+                store.startScan(settings: settings)
+            } else {
+                await store.refreshStatus()
+            }
         }
     }
 
+    /// Shown over the empty table: scan progress, or prompts to scan or add a computer.
     @ViewBuilder private var emptyState: some View {
         if store.scanner.isScanning {
-            ContentUnavailableView("Scanning…", systemImage: "dot.radiowaves.left.and.right",
-                                   description: Text("Looking for computers with Screen Sharing, Apple Remote Desktop and SSH."))
+            ContentUnavailableView(
+                "Scanning…",
+                systemImage: "dot.radiowaves.left.and.right",
+                description: Text("Looking for computers with Screen Sharing, Apple Remote Desktop and SSH.")
+            )
         } else {
             ContentUnavailableView {
                 Label("No Computers", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
@@ -139,7 +222,9 @@ struct ContentView: View {
             Button {
                 store.scanner.isScanning ? store.scanner.cancel() : store.startScan(settings: settings)
             } label: {
-                store.scanner.isScanning ? Label("Stop Scan", systemImage: "stop.circle") : Label("Scan", systemImage: "dot.radiowaves.left.and.right")
+                store.scanner.isScanning
+                    ? Label("Stop Scan", systemImage: "stop.circle")
+                    : Label("Scan", systemImage: "dot.radiowaves.left.and.right")
             }
             .help("Scan the local network (⇧⌘R)")
             Button { showAdd = true } label: { Label("Add", systemImage: "plus") }
@@ -162,10 +247,14 @@ struct ContentView: View {
             Button { actions.terminal(selected) } label: { Label("Terminal", systemImage: "terminal") }
                 .help("Open an SSH terminal")
                 .disabled(selected.isEmpty)
-            Button { actions.runCommand(selected) } label: { Label("Run Command", systemImage: "apple.terminal.on.rectangle") }
+            Button { actions.runCommand(selected) } label: {
+                Label("Run Command", systemImage: "apple.terminal.on.rectangle")
+            }
                 .help("Send a UNIX command to the selected computers")
                 .disabled(selected.isEmpty)
-            Button { actions.files(selected) } label: { Label("Copy Files", systemImage: "arrow.left.arrow.right.square") }
+            Button { actions.files(selected) } label: {
+                Label("Copy Files", systemImage: "arrow.left.arrow.right.square")
+            }
                 .help("Transfer files between computers")
                 .disabled(selected.isEmpty)
         }
@@ -179,7 +268,9 @@ struct ContentView: View {
                     Button { pendingPower = p } label: { Label(p.title, systemImage: p.symbol) }
                 }
                 Divider()
-                Button { actions.curtain(selected, on: true) } label: { Label("Curtain On", systemImage: "eye.slash") }
+                Button { actions.curtain(selected, on: true) } label: {
+                    Label("Curtain On", systemImage: "eye.slash")
+                }
                     .disabled(!selected.contains { $0.curtainSupport.isAvailable })
                 Button { actions.curtain(selected, on: false) } label: { Label("Curtain Off", systemImage: "eye") }
                     .disabled(!selected.contains { $0.curtainSupport.isAvailable })
@@ -195,15 +286,21 @@ struct ContentView: View {
     }
 }
 
+/// Sorts IPv4 addresses numerically, so 10.0.0.9 comes before 10.0.0.10. Unparsable addresses
+/// count as 0 (sorting first), and ties fall back to string order.
 struct IPComparator: SortComparator {
     var order: SortOrder = .forward
     func compare(_ a: String, _ b: String) -> ComparisonResult {
         let x = NetworkInterfaceInfo.parseIP(a) ?? 0, y = NetworkInterfaceInfo.parseIP(b) ?? 0
         let r: ComparisonResult = x == y ? a.compare(b) : (x < y ? .orderedAscending : .orderedDescending)
+        // Flip the result for reverse order; `.orderedSame` stays as is.
         return order == .forward ? r : (r == .orderedAscending ? .orderedDescending : (r == .orderedDescending ? .orderedAscending : r))
     }
 }
 
+// MARK: - Sidebar
+
+/// Sidebar filters (all, online, saved, discovered, per platform, per group) with machine counts.
 struct SidebarView: View {
     @Environment(MachineStore.self) private var store
     @Binding var selection: SidebarItem?
@@ -214,7 +311,12 @@ struct SidebarView: View {
                 row(.all, Text("All Computers"), "desktopcomputer", store.machines.count)
                 row(.online, Text("Online"), "wifi", store.machines.filter(\.isOnline).count)
                 row(.saved, Text("Saved"), "star", store.machines.filter(\.isSaved).count)
-                row(.discovered, Text("Discovered"), "dot.radiowaves.left.and.right", store.machines.filter { !$0.isSaved }.count)
+                row(
+                    .discovered,
+                    Text("Discovered"),
+                    "dot.radiowaves.left.and.right",
+                    store.machines.filter { !$0.isSaved }.count
+                )
             }
             Section("Platforms") {
                 ForEach([RemoteOS.macOS, .windows, .linux]) { os in
@@ -232,6 +334,7 @@ struct SidebarView: View {
         .listStyle(.sidebar)
     }
 
+    /// One sidebar entry with its machine count as a badge.
     func row(_ item: SidebarItem, _ title: Text, _ symbol: String, _ count: Int) -> some View {
         Label { title } icon: { Image(systemName: symbol) }
             .badge(count)
@@ -239,6 +342,9 @@ struct SidebarView: View {
     }
 }
 
+// MARK: - Machine table
+
+/// The sortable, multi-select table of machines with its context menu and double-click action.
 struct MachineTable: View {
     @Environment(MachineStore.self) private var store
     var machines: [Machine]
@@ -288,11 +394,13 @@ struct MachineTable: View {
             let ms = store.machines(Array(ids))
             if !ms.isEmpty { menu(ms) }
         } primaryAction: { ids in
+            // Double-click: control the screen when possible, otherwise fall back to a terminal.
             let ms = store.machines(Array(ids))
             if ms.contains(where: \.canScreenShare) { actions.control(ms) } else { actions.terminal(ms) }
         }
     }
 
+    /// Context menu for the clicked or selected machines.
     @ViewBuilder func menu(_ ms: [Machine]) -> some View {
         Button("Control") { actions.control(ms) }
         Button("Observe") { actions.observe(ms) }
@@ -308,7 +416,9 @@ struct MachineTable: View {
         }
         Divider()
         if ms.count == 1 {
-            Button("Screen Sharing Credentials…") { credentialTarget = CredentialTarget(machine: ms[0], kind: .screenSharing) }
+            Button("Screen Sharing Credentials…") {
+                credentialTarget = CredentialTarget(machine: ms[0], kind: .screenSharing)
+            }
             Button("SSH Credentials…") { credentialTarget = CredentialTarget(machine: ms[0], kind: .ssh) }
             Divider()
         }

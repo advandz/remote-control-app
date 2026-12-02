@@ -12,6 +12,7 @@ import Observation
 @MainActor
 @Observable
 final class VNCSession: Identifiable {
+    /// Connection lifecycle as shown in the UI.
     enum State: Equatable {
         case idle, connecting(String), connected, needsCredentials(needsUsername: Bool, message: String?), failed(String), disconnected
     }
@@ -21,11 +22,13 @@ final class VNCSession: Identifiable {
     var state: State = .idle
     var desktopName = ""
     var framebufferSize: CGSize = .zero
+    /// View-only: no input is sent and remote clipboard/bell are ignored.
     var observeMode: Bool
     var hasFrame = false
     var commandAsControl = false
     var lastClipboard: String?
 
+    // Not observed: frames arrive many times a second and would invalidate SwiftUI needlessly.
     @ObservationIgnored private(set) var connection: RFBConnection?
     @ObservationIgnored private weak var view: VNCDisplayView?
     @ObservationIgnored private var lastImage: CGImage?
@@ -35,14 +38,17 @@ final class VNCSession: Identifiable {
         self.machine = machine
         self.observeMode = observeMode
         self.updateInterval = updateInterval
+        // Per-machine setting wins; otherwise map Command to Control for non-Mac hosts if enabled globally.
         self.commandAsControl = machine.commandAsControl ?? (machine.os != .macOS && AppSettings.shared.commandAsControlForPC)
     }
 
+    /// Connects a display view and shows the last frame immediately, so a recreated view isn't blank.
     func attach(view: VNCDisplayView) {
         self.view = view
         if let lastImage { view.display(image: lastImage) }
     }
 
+    /// Starts a new connection, using `credential` or the one saved in the Keychain.
     func connect(credential: Credential? = nil) {
         disconnect()
         let cred = credential ?? KeychainService.resolve(kind: .screenSharing, machine: machine)
@@ -52,6 +58,7 @@ final class VNCSession: Identifiable {
         opts.minUpdateInterval = updateInterval
         opts.preferZRLE = AppSettings.shared.preferZRLE
         let conn = RFBConnection(options: opts)
+        // RFBConnection always calls back on the main queue.
         conn.onEvent = { [weak self] e in
             MainActor.assumeIsolated { self?.handle(e, connection: conn) }
         }
@@ -67,7 +74,9 @@ final class VNCSession: Identifiable {
         if case .connected = state { state = .disconnected }
     }
 
+    /// Applies a connection event to the observable state.
     private func handle(_ e: RFBConnection.Event, connection conn: RFBConnection) {
+        // Ignore late events from a connection that has since been replaced.
         guard conn === connection else { return }
         switch e {
         case .status(let s):
@@ -76,6 +85,7 @@ final class VNCSession: Identifiable {
             desktopName = name
             framebufferSize = CGSize(width: w, height: h)
             state = .connected
+            // Remember that this is an Apple Screen Sharing host, so the UI can ask for a user name next time.
             if apple, machine.rfbVersion != "003.889" {
                 machine.rfbVersion = "003.889"
                 machine.services.insert(.ard)
@@ -98,6 +108,7 @@ final class VNCSession: Identifiable {
             if !observeMode { NSSound.beep() }
         case .closed(let error):
             connection = nil
+            // Credential problems lead to a credentials prompt rather than a plain failure.
             if let error = error as? RFBError {
                 switch error {
                 case .credentialsRequired(let u):
@@ -115,6 +126,7 @@ final class VNCSession: Identifiable {
         }
     }
 
+    /// Sends the local clipboard text to the remote machine.
     func sendClipboard() {
         guard let s = NSPasteboard.general.string(forType: .string) else { return }
         connection?.sendClipboard(s)
@@ -130,6 +142,7 @@ final class VNCSession: Identifiable {
         }
     }
 
+    /// Sends Control_L + Alt_L + Delete, releasing in reverse order.
     func sendCtrlAltDel() {
         guard let c = connection else { return }
         for s: UInt32 in [0xffe3, 0xffe9, 0xffff] { c.sendKey(s, down: true) }
