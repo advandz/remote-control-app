@@ -1,3 +1,10 @@
+#
+#  .gitignore
+#  Remote Control
+#
+#  Copyright © 2026 Advandz Technologies, LLC.
+#
+
 .build/
 build/
 .swiftpm/
