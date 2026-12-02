@@ -158,15 +158,6 @@ To check that SSH can read passwords from the Keychain (it saves, reads back and
 | **Wake-on-LAN** | A magic packet on UDP ports 9 and 7 to the broadcast address of every local network. |
 | **Curtain mode** | **Linux:** turns the display off and disables local keyboards and mice, keeping the virtual input VNC uses. **Windows:** turns the monitor off, but local input can wake it. **macOS:** not available, because Apple's curtain mode is a private Remote Desktop feature. |
 
-## Good to know
-
-- Sign-in methods other than Apple Remote Desktop, VNC password and none aren't supported yet, for example VeNCrypt/TLS (some TigerVNC setups) or RealVNC's RA2. The error message names the method the server asked for.
-- Tight and JPEG encodings aren't supported, so the server sends ZRLE or Hextile instead, and clipboard text is limited to Latin-1.
-- Apple's options to log in as another user or use a virtual display aren't supported.
-- The app isn't sandboxed, because it runs `ssh` and `sftp` and sends broadcast packets for Wake-on-LAN.
-- Computers you've found or saved are kept in `~/Library/Application Support/Remote Control`, and passwords only in your login keychain. Nothing leaves your Mac except the connections you make and the update check, which asks GitHub for the repository's tags.
-- So far it has been tested against macOS Screen Sharing. Windows and Linux computers haven't been tested yet.
-
 ## License
 
 Copyright © 2026 Advandz Technologies, LLC. Released under the [MIT License](LICENSE).
