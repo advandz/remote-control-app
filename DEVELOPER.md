@@ -53,7 +53,7 @@ The icon is an Icon Composer document, `Resources/AppIcon.icon`, with light, dar
 Updates are signed: the app only installs a disk image whose signature matches the public key built into it (`Sources/RemoteApp/Services/UpdateSigning.swift`), so a forged or tampered download is rejected. The signed message includes the version, so an older image can't be passed off as a newer release.
 
 1. One time: `swift Scripts/sign-update.swift keygen` creates the private key in `~/.com.advandz.remotecontrol/` (outside this repository) and prints the public key to put in `UpdateSigning.swift`. Back the key up and never commit it. Losing it means existing installs can't be updated automatically.
-2. Set the version (`CFBundleShortVersionString` and `CFBundleVersion`) in `Resources/Info.plist`.
+2. Set the version (`CFBundleShortVersionString` and `CFBundleVersion`) in `Resources/Info.plist`. Edit the file directly: `PlistBuddy` and `plutil` rewrite it and drop the copyright comment.
 3. Run `./build-app.sh`. It builds the app and DMG and signs the DMG, writing `build/Remote-Control-<version>.dmg.sig`.
 4. Commit, then tag and publish the release, attaching **both** files:
 
